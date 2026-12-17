@@ -1,0 +1,24 @@
+-- A list of 100,000 items is encoded and decoded in constant stack
+::install nanyx.cbor ./nanyx.cbor
+
+import nanyx.cbor/cbor as cbor
+
+def items = list.map(
+  list.fromSeq(Interval.toSeq(1..100_000))
+  { n ->
+    #map(
+      [
+        (#text("id"), #int(n))
+        (#text("name"), #text("item {n}"))
+        (#text("score"), #float(int.toFloat(n) / 4.0))
+      ]
+    )
+  }
+)
+
+def bytes = cbor.encode(#array(items))
+println("{array.length(bytes)} bytes")
+
+match cbor.decode(bytes)
+  | #some(#array(read)) -> println("{list.length(read)} items, the same: {read == items}")
+  | other -> println(cbor.describe(other))

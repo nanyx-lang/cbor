@@ -1,0 +1,20 @@
+Not CBOR at byte 0: Expected an item, found the end of the bytes
+Not CBOR at byte 0: Expected 1 byte of argument after the initial byte, found the end of the bytes
+Not CBOR at byte 0: Expected 2 bytes of argument after the initial byte, found the end of the bytes
+Not CBOR at byte 0: The additional information 28 is reserved
+Not CBOR at byte 0: The string's length, 3 bytes, runs past the end of the bytes
+Not CBOR at byte 0: A text string must be UTF-8
+Not CBOR at byte 7: A map holds the key "a" twice
+Not CBOR at byte 5: A map holds the key 1 twice
+Not CBOR at byte 9: Expected the end of the bytes after the item
+Not CBOR at byte 0: The string's length, 9223372036854775807 bytes, runs past the end of the bytes
+Not CBOR at byte 0: The array's 256 items can't fit in the bytes left
+Not CBOR at byte 0: A break code ends only an item of indefinite length
+Not CBOR at byte 0: An item of major type 0 can't have an indefinite length
+Not CBOR at byte 0: The simple value 5 must be written in the initial byte
+Not CBOR at byte 1: A chunk of a string of indefinite length must be a string of the same type
+Not CBOR at byte 1: A chunk of a string of indefinite length must have a definite length
+Not CBOR at byte 1: Expected the end of the bytes after the item
+255(0)
+Not CBOR at byte 0: The tag number 9223372036854775808 is past the range of int
+Not CBOR at byte 513: Items nest more than 512 deep

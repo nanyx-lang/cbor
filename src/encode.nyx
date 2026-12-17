@@ -1,0 +1,178 @@
+-- Part of the module cbor, which cbor.nyx starts: writing an item as bytes, in CBOR's preferred
+-- serialization, and in its core deterministic encoding.
+@partial export module cbor
+
+--| Whether a map's pairs are written in the order they are held, `#asHeld`, or sorted by their keys'
+  bytes, `#sorted`.
+type Order = #asHeld | #sorted
+
+--| Emits the byte `b`, from 0 to 255.
+def put: [Emit(UInt8)] int -> () = { b ->
+  emit(UInt8.fromInt(b))
+}
+
+--| Emits the `count` low bytes of `bits`, the highest first.
+def putBigEndian: [Emit(UInt8)] int, int -> () = { bits, count ->
+  if count > 0 then
+    put(int.bitAnd(int.shiftRightUnsigned(bits, 8 * (count - 1)), 255))
+    putBigEndian(bits, count - 1)
+}
+
+--| Emits the head of an item of major type `major` whose argument is `n`, which isn't negative, in
+  as few bytes as hold it.
+def putHead: [Emit(UInt8)] int, int -> () = { major, n ->
+  def initial = int.shiftLeft(major, 5)
+
+  if n < 24
+    then put(initial + n)
+    else if n < 256 then
+      put(initial + 24)
+      put(n)
+    else if n < 65536 then
+      put(initial + 25)
+      putBigEndian(n, 2)
+    else if n < 4294967296 then
+      put(initial + 26)
+      putBigEndian(n, 4)
+    else
+      put(initial + 27)
+      putBigEndian(n, 8)
+}
+
+--| Emits the head of an item of major type `major` whose argument is `n`, which may be 2^63 or more.
+def putUnsignedHead: [Emit(UInt8)] int, UInt64 -> () = { major, n ->
+  def top: UInt64 = 9223372036854775808
+
+  if n < top then putHead(major, orCrash(UInt64.toInt(n), "A UInt64 below 2^63 is an int")) else
+    put(int.shiftLeft(major, 5) + 27)
+    putBigEndian(int.bitOr(orCrash(UInt64.toInt(n - top), "Below 2^63"), int.minValue), 8)
+}
+
+--| Emits the bytes of `bytes`.
+def putBytes: [Emit(UInt8)] Array(UInt8) -> () = { bytes ->
+  array.fold(bytes, (), { _, b -> emit(b) })
+}
+
+--| Emits `item`, with each map's pairs in `order`.
+def putItem: [Emit(UInt8)] Cbor, Order -> () = { item, order ->
+  match item
+    | #int(n) -> (if n >= 0 then putHead(0, n) else putHead(1, -1 - n))
+    | #bigUnsigned(n) -> putUnsignedHead(0, n)
+    | #bigNegative(n) -> putUnsignedHead(1, n)
+    | #bytes(b) ->
+      putHead(2, array.length(b))
+      putBytes(b)
+    | #text(s) ->
+      def b = string.toUtf8(s)
+      putHead(3, array.length(b))
+      putBytes(b)
+    | #array(items) ->
+      putHead(4, list.length(items))
+      putItems(items, order)
+    | #map(pairs) ->
+      putHead(5, list.length(pairs))
+      putPairs(pairs, order)
+    | #tag(number, inner) ->
+      if number < 0 then crash("#tag({number}, ...) has a negative tag number")
+      putHead(6, number)
+      putItem(inner, order)
+    | #float(x) ->
+      def f = floatBits(x)
+      put(224 + f.info)
+      putBigEndian(f.bits, argumentBytes(f.info))
+    | #bool(b) -> put(if b then 245 else 244)
+    | #null -> put(246)
+    | #undefined -> put(247)
+    | #simple(n) -> putSimple(n)
+}
+
+--| Emits the simple value `n`: in the initial byte below 24, and in the byte after it from 32 to
+  255. Any other `n` isn't a simple value CBOR can write.
+def putSimple: [Emit(UInt8)] int -> () = { n ->
+  if n >= 0 and n < 24
+    then put(224 + n)
+    else if n >= 32 and n < 256 then
+      put(248)
+      put(n)
+    else crash("#simple({n}) isn't a simple value CBOR can write: they are 0 to 23 and 32 to 255")
+}
+
+--| Emits each of `items`.
+def putItems: [Emit(UInt8)] list(Cbor), Order -> () = { items, order ->
+  match items
+    | [] -> ()
+    | [item, ...rest] ->
+      putItem(item, order)
+      putItems(rest, order)
+}
+
+--| Emits each of `pairs`, a key then its value, in `order`.
+def putPairs: [Emit(UInt8)] list((Cbor, Cbor)), Order -> () = { pairs, order ->
+  match order
+    | #asHeld -> putPairsAsHeld(pairs, order)
+    | #sorted -> putSortedPairs(sortedByKey(pairs))
+}
+
+--| Emits each of `pairs` in the order they are held.
+def putPairsAsHeld: [Emit(UInt8)] list((Cbor, Cbor)), Order -> () = { pairs, order ->
+  match pairs
+    | [] -> ()
+    | [(key, value), ...rest] ->
+      putItem(key, order)
+      putItem(value, order)
+      putPairsAsHeld(rest, order)
+}
+
+--| A pair of a map with its key already written.
+type KeyedPair = (key: list(int), value: Cbor)
+
+--| `pairs`, each key written in the deterministic encoding, sorted by those bytes.
+def sortedByKey: list((Cbor, Cbor)) -> list(KeyedPair) = { pairs ->
+  pairs
+    \list.map { pair -> KeyedPair(key = bytesOf(pair.0, #sorted), value = pair.1) }
+    \list.sortWith { x, y -> compareBytes(x.key, y.key) }
+}
+
+--| `item`'s bytes, as ints, with each map's pairs in `order`.
+def bytesOf: Cbor, Order -> list(int) = { item, order ->
+  list.map(list.build { putItem(item, order) }, UInt8.toInt)
+}
+
+--| `xs` and `ys` compared byte by byte, a shorter one first when it starts the other.
+def compareBytes: list(int), list(int) -> #less | #equal | #greater = { xs, ys ->
+  match (xs, ys)
+    | ([], []) -> #equal
+    | ([], _) -> #less
+    | (_, []) -> #greater
+    | ([x, ...xRest], [y, ...yRest]) ->
+      if x < y then #less else if x > y then #greater else compareBytes(xRest, yRest)
+}
+
+--| Emits each of `pairs`, its key's bytes and then its value.
+def putSortedPairs: [Emit(UInt8)] list(KeyedPair) -> () = { pairs ->
+  match pairs
+    | [] -> ()
+    | [pair, ...rest] ->
+      list.fold(pair.key, (), { _, b -> put(b) })
+      putItem(pair.value, #sorted)
+      putSortedPairs(rest)
+}
+
+--| `item` as CBOR bytes, in the preferred serialization: each integer, length and tag number in the
+  shortest head that holds it, each float in the shortest of half, single and double precision that
+  holds its value, and each map's pairs in the order they are held.
+  `cbor.encode(#array([#int(1), #text("a")]))` is `Array[130, 1, 97, 97]`.
+
+  `#simple(n)` for an `n` from 24 to 31, or outside 0 to 255, isn't a simple value CBOR can write,
+  and nor is a negative tag number: either stops the program.
+export def encode: Cbor -> Array(UInt8) = { item ->
+  array.build { putItem(item, #asHeld) }
+}
+
+--| `item` as CBOR bytes, in the core deterministic encoding of RFC 8949, section 4.2.1: as
+  [`encode`] writes it, but with each map's pairs sorted by their keys' bytes, so that equal items
+  give equal bytes whatever order their maps were built in. It sorts each map, so it takes longer
+  than `encode`.
+export def encodeDeterministic: Cbor -> Array(UInt8) = { item ->
+  array.build { putItem(item, #sorted) }
+}

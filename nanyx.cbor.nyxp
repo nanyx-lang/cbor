@@ -1,0 +1,9 @@
+package = (
+  name = "nanyx.cbor"
+  version = "0.1.0"
+  repository = "nanyx-lang/cbor"
+  description = "Reading and writing CBOR (RFC 8949)"
+  license = "MIT"
+  nanyx = "0.84"
+  sources = ["src/**/*.nyx"]
+)
