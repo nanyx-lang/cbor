@@ -1,0 +1,79 @@
+-- Part of the module cbor, which cbor.nyx starts: writing an item in RFC 8949's diagnostic notation.
+@partial export module cbor
+
+--| The hexadecimal digits, lowercase.
+def hexDigits: string = "0123456789abcdef"
+
+--| The hexadecimal digit of `n`, from 0 to 15.
+def hexDigit: int -> string = { n ->
+  string.substring(hexDigits, start = n, length = 1)
+}
+
+--| The byte `b` as two hexadecimal digits.
+def hexByte: int -> string = { b ->
+  hexDigit(int.shiftRight(b, 4)) ++ hexDigit(int.bitAnd(b, 15))
+}
+
+--| `bytes` as a byte string in diagnostic notation, `h'` then two hexadecimal digits a byte, then `'`.
+def bytesText: Array(UInt8) -> string = { bytes ->
+  "h'" ++ string.concat(list.map(array.toList(bytes), { b -> hexByte(UInt8.toInt(b)) })) ++ "'"
+}
+
+--| Emits the bytes that write the byte `b` of a text string inside its quotes: `\"`, `\\`, a control
+  character as `\u` and four hexadecimal digits, and any other byte as itself.
+def putEscaped: [Emit(UInt8)] int -> () = { b ->
+  if b == 34 or b == 92 then
+    put(92)
+    put(b)
+  else if b < 32
+    then string.toUtf8("\\u00" ++ hexByte(b)) \array.fold((), { _, e -> emit(e) })
+    else put(b)
+}
+
+--| `s` as a text string in diagnostic notation: in double quotes, with `"`, `\` and control
+  characters escaped as JSON escapes them.
+def quoted: string -> string = { s ->
+  def escaped = array.build {
+    array.fold(string.toUtf8(s), (), { _, b -> putEscaped(UInt8.toInt(b)) })
+  }
+
+  "\"" ++ orCrash(string.fromUtf8(escaped), "Escaping keeps text UTF-8") ++ "\""
+}
+
+--| `x` in diagnostic notation: `Infinity`, `-Infinity` and `NaN` by name, and any other float as
+  its shortest decimal that reads back as it, with a `.` or an exponent.
+def floatText: float -> string = { x ->
+  if x != x then "NaN" else "{x}"
+}
+
+--| `n`, the argument of `#bigNegative(n)`, as the number `-1 - n` it stands for.
+def bigNegativeText: UInt64 -> string = { n ->
+  if n == UInt64.maxValue then "-18446744073709551616" else "-{n + 1}"
+}
+
+--| `item` in RFC 8949's diagnostic notation, section 8: `[1, "two", h'03']`,
+  `{"name": "Ada", 1: true}`, `1(1700000000)`. Integers are written in decimal, byte strings in
+  hexadecimal, text strings in double quotes with JSON's escapes, a tag as its number with the item
+  it tags in parentheses, and the simple values as `false`, `true`, `null`, `undefined` and
+  `simple(n)`.
+export def diagnostic: Cbor -> string = { item ->
+  match item
+    | #int(n) -> "{n}"
+    | #bigUnsigned(n) -> "{n}"
+    | #bigNegative(n) -> bigNegativeText(n)
+    | #bytes(b) -> bytesText(b)
+    | #text(s) -> quoted(s)
+    | #array(items) -> "[" ++ string.join(list.map(items, diagnostic), ", ") ++ "]"
+    | #map(pairs) -> "\{" ++ string.join(list.map(pairs, pairText), ", ") ++ "\}"
+    | #tag(number, inner) -> "{number}(" ++ diagnostic(inner) ++ ")"
+    | #float(x) -> floatText(x)
+    | #bool(b) -> (if b then "true" else "false")
+    | #null -> "null"
+    | #undefined -> "undefined"
+    | #simple(n) -> "simple({n})"
+}
+
+--| A pair of a map in diagnostic notation, its key, `: ` and its value.
+def pairText: Cbor, Cbor -> string = { pair ->
+  diagnostic(pair.0) ++ ": " ++ diagnostic(pair.1)
+}

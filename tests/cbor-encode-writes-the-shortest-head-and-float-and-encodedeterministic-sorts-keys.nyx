@@ -1,0 +1,63 @@
+-- cbor.encode writes each integer, length and tag in its shortest head and each float in the
+-- shortest precision that keeps it; cbor.encodeDeterministic also sorts each map's keys by their bytes
+::install nanyx.cbor ./nanyx.cbor
+
+import nanyx.cbor/cbor as cbor
+
+def hex = { (bytes: Array(UInt8)) ->
+  def text = cbor.diagnostic(#bytes(bytes))
+  string.substring(text, start = 2, length = string.length(text) - 3)
+}
+
+def show = { (item: cbor.Cbor) ->
+  def bytes = cbor.encode(item)
+
+  def back = match cbor.decode(bytes)
+    | #some(read) -> (if read == item or cbor.diagnostic(read) == cbor.diagnostic(item)
+      then ""
+      else " read back as {cbor.diagnostic(read)}")
+    | failure -> " " ++ cbor.describe(failure)
+
+  println("{cbor.diagnostic(item)}: {hex(bytes)}{back}")
+}
+
+def top: UInt64 = 9223372036854775808
+
+show(#int(int.maxValue))
+show(#int(int.minValue))
+show(#int(4294967295))
+show(#int(4294967296))
+show(#bigUnsigned(top))
+show(#bigUnsigned(UInt64.maxValue))
+show(#bigNegative(top))
+show(#bigNegative(5))
+show(#float(0.5))
+show(#float(0.1))
+show(#float(100000.0))
+show(#float(1.0e-7))
+show(#float(5.877471754111438e-39))
+show(#float(1.401298464324817e-45))
+show(#float(5.0e-324))
+show(#float(1.7976931348623157e308))
+show(#float(-65504.0))
+show(#float(65505.0))
+show(#tag(1, #int(1700000000)))
+show(#tag(55799, #null))
+show(#simple(32))
+show(#text("tab\there \"quoted\" \u{1}"))
+
+def unsorted = #map(
+  [
+    (#text("b"), #int(2))
+    (#int(10), #int(1))
+    (#text("a"), #map([(#int(-1), #null), (#int(1), #null)]))
+    (#int(-1), #bool(true))
+  ]
+)
+
+println("as held:       {hex(cbor.encode(unsorted))}")
+println("deterministic: {hex(cbor.encodeDeterministic(unsorted))}")
+
+match cbor.decode(cbor.encode(#tag(55799, #array([]))))
+  | #some(item) -> println("a tag 55799 around the whole item is removed: {cbor.diagnostic(item)}")
+  | failure -> println(cbor.describe(failure))

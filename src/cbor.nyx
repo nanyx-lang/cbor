@@ -1,0 +1,415 @@
+--| CBOR, the Concise Binary Object Representation of RFC 8949: bytes read into a [`Cbor`] value,
+  and a value written back out as bytes.
+
+  [`decode`] reads bytes into a `Cbor`, or says at which byte they stop being CBOR and why, as a
+  [`CborError`]. [`encode`] writes a value in CBOR's preferred serialization: each integer, length
+  and tag in its shortest head, and each float in the shortest of half, single and double precision
+  that keeps its value. [`encodeDeterministic`] also sorts each map's keys by their encoded bytes,
+  as RFC 8949's core deterministic encoding does, so that equal values give equal bytes.
+  [`diagnostic`] writes a value in RFC 8949's diagnostic notation, `[1, "two", h'03']`, for tests
+  and messages. A program names `nanyx.cbor` in its manifest's `dependencies`, or a script in an
+  `::install` line, and imports it as `import nanyx.cbor/cbor as cbor`.
+
+  A tag is read as `#tag(number, value)` and left for the program to interpret: what tag 1 or tag 37
+  means is up to the reader, so [`decode`] doesn't guess. The one tag it removes is 55799, which
+  only says that what follows is CBOR, when it wraps the whole of the bytes.
+
+  [`decode`] reads every well-formed item, indefinite lengths included, and joins the chunks of an
+  indefinite-length string. It refuses text that isn't UTF-8, a map with the same key twice, and
+  nesting deeper than 512 items, and checks a length against the bytes left before it reads them,
+  so a few bytes that claim a string of 2^64 bytes are an error, not an attempt to read one.
+
+  Each function calls itself in tail position along an array or a map, so a value of any length is
+  read and written in time in proportion to its size. Only nesting takes stack.
+@partial export module cbor
+
+import nanyx/string
+
+--| A CBOR data item.
+
+  - `#int` is an integer from -2^63 to 2^63-1, the range of `int`. CBOR's integers run one bit
+    further each way: `#bigUnsigned(n)` is `n`, from 2^63 to 2^64-1, and `#bigNegative(n)` is
+    `-1 - n`, from -2^64 to -2^63-1.
+  - `#bytes` is a byte string and `#text` a UTF-8 text string.
+  - `#array` holds its items, and `#map` its pairs of key and value in the order they are read. A key
+    can be any item.
+  - `#tag(number, item)` is `item` tagged with `number`, which reads it with a meaning of its own.
+    Tag numbers aren't negative, and [`decode`] refuses one of 2^63 or more, which no tag uses.
+  - `#float` is a float of any precision: a half or a single is widened to a `float`, which holds
+    its value exactly.
+  - `#bool`, `#null` and `#undefined` are CBOR's simple values 20 to 23, and `#simple(n)` any other.
+export type Cbor =
+  | #int(int)
+  | #bigUnsigned(UInt64)
+  | #bigNegative(UInt64)
+  | #bytes(Array(UInt8))
+  | #text(string)
+  | #array(list(Cbor))
+  | #map(list((Cbor, Cbor)))
+  | #tag(int, Cbor)
+  | #float(float)
+  | #bool(bool)
+  | #null
+  | #undefined
+  | #simple(int)
+
+--| Why [`decode`] read no item: `#invalidCbor`, with the byte the problem is at, counting from 0,
+  and what it found there.
+export type CborError = #invalidCbor(position: int, message: string)
+
+-- Reading ---------------------------------------------------------------------------------------
+--
+-- Each function takes the byte to read from and gives back the byte after what it read, or the
+-- byte where the bytes stop being CBOR and why.
+
+--| What reading an item gives: the item and the byte after it, or the byte where the bytes stop
+  being CBOR and why.
+type Read = #read(Cbor, int) | #failed(int, string)
+
+--| What reading an item's head gives: its major type, its argument and the byte after it; or an
+  indefinite length, `#indefinite`, with its major type and the byte after it; or a failure. An
+  argument of 8 bytes is held as the bits of an `int`, so one of 2^63 or more is negative.
+type Head =
+  | #head(major: int, argument: int, after: int)
+  | #indefinite(major: int, after: int)
+  | #failed(int, string)
+
+--| How deep items may nest before [`decode`] stops: deep enough for any document a person would
+  write, and shallow enough that hostile bytes can't run the stack out.
+def maxDepth: int = 512
+
+--| The byte of `bytes` at `i`, or -1 past its end.
+def byteAt: Array(UInt8), int -> int = { bytes, i ->
+  match array.at(bytes, i)
+    | #some(b) -> UInt8.toInt(b)
+    | #notFound -> -1
+}
+
+--| The `count` bytes of `bytes` from `i`, as a big-endian unsigned number held in the bits of an
+  `int`, after `value`.
+def bigEndian: Array(UInt8), int, int, int -> int = { bytes, i, count, value ->
+  if count == 0
+    then value
+    else bigEndian(bytes, i + 1, count - 1, int.bitOr(int.shiftLeft(value, 8), byteAt(bytes, i)))
+}
+
+--| How many bytes the argument takes after an initial byte whose additional information is `info`,
+  from 24 to 27.
+def argumentBytes: int -> int = { info ->
+  int.shiftLeft(1, info - 24)
+}
+
+--| The head of the item at byte `i`: its initial byte and the argument after it.
+def readHead: Array(UInt8), int -> Head = { bytes, i ->
+  def initial = byteAt(bytes, i)
+  def major = int.shiftRight(initial, 5)
+  def info = int.bitAnd(initial, 31)
+
+  if initial < 0
+    then #failed(i, "Expected an item, found the end of the bytes")
+    else if info < 24
+      then #head(major = major, argument = info, after = i + 1)
+      else if info < 28
+        then argumentHead(bytes, i, major, argumentBytes(info))
+        else if info < 31
+          then #failed(i, "The additional information {info} is reserved")
+          else #indefinite(major = major, after = i + 1)
+}
+
+--| The head of the item at byte `i`, of major type `major`, whose argument takes the `count` bytes
+  after it.
+def argumentHead: Array(UInt8), int, int, int -> Head = { bytes, i, major, count ->
+  if i + 1 + count > array.length(bytes)
+    then #failed(
+      i
+      "Expected {byteCount(count)} of argument after the initial byte, found the end of the bytes"
+    )
+    else #head(major = major, argument = bigEndian(bytes, i + 1, count, 0), after = i + 1 + count)
+}
+
+--| `count` bytes, as text: `1 byte`, `2 bytes`.
+def byteCount: int -> string = { count ->
+  if count == 1 then "1 byte" else "{count} bytes"
+}
+
+--| `bits`, the bits of an `int` read as an unsigned number of 2^63 or more.
+def unsignedOf: int -> UInt64 = { bits ->
+  def top: UInt64 = 9223372036854775808
+  UInt64.fromInt(int.bitAnd(bits, int.maxValue)) + top
+}
+
+--| The item at byte `i`, `depth` items deep.
+def readItem: Array(UInt8), int, int -> Read = { bytes, i, depth ->
+  if depth > maxDepth
+    then #failed(i, "Items nest more than {maxDepth} deep")
+    else match readHead(bytes, i)
+      | #head(major, argument, after) -> readDefinite(bytes, i, major, argument, after, depth)
+      | #indefinite(major, after) -> readIndefinite(bytes, i, major, after, depth)
+      | #failed(at, message) -> #failed(at, message)
+}
+
+--| The item at byte `i`, of major type `major`, whose head's argument is `argument` and ends before
+  byte `after`.
+def readDefinite
+  : Array(UInt8), int, int, int, int, int -> Read
+  = { bytes, i, major, argument, after, depth ->
+    match major
+      | 0 -> #read(
+        (if argument >= 0 then #int(argument) else #bigUnsigned(unsignedOf(argument)))
+        after
+      )
+      | 1 -> #read(
+        (if argument >= 0 then #int(-1 - argument) else #bigNegative(unsignedOf(argument)))
+        after
+      )
+      | 2 -> bytesItem(readString(bytes, i, argument, after))
+      | 3 -> textItem(i, readString(bytes, i, argument, after))
+      | 4 -> readArray(bytes, i, argument, after, depth)
+      | 5 -> readMap(bytes, i, argument, after, depth)
+      | 6 -> readTag(bytes, i, argument, after, depth)
+      | _ -> readSimple(bytes, i, argument, after)
+  }
+
+--| What reading a string's bytes gives: the bytes and the byte after them, or a failure.
+type ReadBytes = #bytes(Array(UInt8), int) | #failed(int, string)
+
+--| The `length` bytes of the string whose head is at byte `i` and ends before byte `after`.
+def readString: Array(UInt8), int, int, int -> ReadBytes = { bytes, i, length, after ->
+  if length < 0 or length > array.length(bytes) - after
+    then #failed(
+      i
+      "The string's length, {lengthText(length)} bytes, runs past the end of the bytes"
+    )
+    else #bytes(Slice.toArray(array.slice(bytes, after..<after + length)), after + length)
+}
+
+--| A length read from a head, which may be 2^63 or more, as text.
+def lengthText: int -> string = { length ->
+  if length >= 0 then "{length}" else "{unsignedOf(length)}"
+}
+
+--| What reading a byte string gave, as an item.
+def bytesItem: ReadBytes -> Read = {
+  | #bytes(b, after) -> #read(#bytes(b), after)
+  | #failed(at, message) -> #failed(at, message)
+}
+
+--| What reading a text string whose head is at byte `i` gave, as an item.
+def textItem: int, ReadBytes -> Read = { i, read ->
+  match read
+    | #bytes(b, after) -> textOf(i, b, after)
+    | #failed(at, message) -> #failed(at, message)
+}
+
+--| The text string `b`, whose head is at byte `i`, if it is UTF-8.
+def textOf: int, Array(UInt8), int -> Read = { i, b, after ->
+  match string.fromUtf8(b)
+    | #some(s) -> #read(#text(s), after)
+    | #invalidUtf8 -> #failed(i, "A text string must be UTF-8")
+}
+
+--| The array of `count` items whose head is at byte `i` and ends before byte `after`.
+def readArray: Array(UInt8), int, int, int, int -> Read = { bytes, i, count, after, depth ->
+  if count < 0 or count > array.length(bytes) - after
+    then #failed(i, "The array's {lengthText(count)} items can't fit in the bytes left")
+    else readItems(bytes, after, count, depth, [])
+}
+
+--| The `count` items of an array from byte `i` on, after `items`, which hold those before them, last
+  first.
+def readItems: Array(UInt8), int, int, int, list(Cbor) -> Read = { bytes, i, count, depth, items ->
+  if count == 0
+    then #read(#array(list.reverse(items)), i)
+    else match readItem(bytes, i, depth + 1)
+      | #read(item, after) -> readItems(bytes, after, count - 1, depth, [item, ...items])
+      | #failed(at, message) -> #failed(at, message)
+}
+
+--| The map of `count` pairs whose head is at byte `i` and ends before byte `after`.
+def readMap: Array(UInt8), int, int, int, int -> Read = { bytes, i, count, after, depth ->
+  if count < 0 or count > (array.length(bytes) - after) // 2
+    then #failed(i, "The map's {lengthText(count)} pairs can't fit in the bytes left")
+    else readPairs(bytes, after, count, depth, [])
+}
+
+--| The `count` pairs of a map from byte `i` on, after `pairs`, which hold those before them, last
+  first.
+def readPairs
+  : Array(UInt8), int, int, int, list((Cbor, Cbor)) -> Read
+  = { bytes, i, count, depth, pairs ->
+    if count == 0
+      then mapOf(i, list.reverse(pairs))
+      else match readPair(bytes, i, depth)
+        | #pair(pair, after) -> readPairs(bytes, after, count - 1, depth, [pair, ...pairs])
+        | #failed(at, message) -> #failed(at, message)
+  }
+
+--| What reading a pair of a map gives.
+type ReadPair = #pair((Cbor, Cbor), int) | #failed(int, string)
+
+--| The pair of a map at byte `i`: a key, then a value.
+def readPair: Array(UInt8), int, int -> ReadPair = { bytes, i, depth ->
+  match readItem(bytes, i, depth + 1)
+    | #read(key, afterKey) -> valueOf(key, readItem(bytes, afterKey, depth + 1))
+    | #failed(at, message) -> #failed(at, message)
+}
+
+--| The pair of `key` and what reading its value gave.
+def valueOf: Cbor, Read -> ReadPair = { key, read ->
+  match read
+    | #read(value, after) -> #pair((key, value), after)
+    | #failed(at, message) -> #failed(at, message)
+}
+
+--| The map of `pairs`, which ends before byte `after`, unless a key is in it twice.
+def mapOf: int, list((Cbor, Cbor)) -> Read = { after, pairs ->
+  match firstRepeated(list.map(pairs, { pair -> pair.0 }), Set.empty, [])
+    | #some(key) -> #failed(after, "A map holds the key {diagnostic(key)} twice")
+    | #none -> #read(#map(pairs), after)
+}
+
+--| The first of `keys` that is also before it, comparing text keys through `texts` and any other
+  through `others`.
+def firstRepeated
+  : list(Cbor), Set(string), list(Cbor) -> #some(Cbor) | #none
+  = { keys, texts, others ->
+    match keys
+      | [] -> #none
+      | [#text(s), ...rest] ->
+        if Set.contains(texts, s)
+          then #some(#text(s))
+          else firstRepeated(rest, Set.insert(texts, s), others)
+      | [key, ...rest] ->
+        if list.contains(others, key)
+          then #some(key)
+          else firstRepeated(rest, texts, [key, ...others])
+  }
+
+--| The item tagged `number`, whose head is at byte `i` and ends before byte `after`.
+def readTag: Array(UInt8), int, int, int, int -> Read = { bytes, i, number, after, depth ->
+  if number < 0
+    then #failed(i, "The tag number {unsignedOf(number)} is past the range of int")
+    else match readItem(bytes, after, depth + 1)
+      | #read(item, end) -> #read(#tag(number, item), end)
+      | #failed(at, message) -> #failed(at, message)
+}
+
+--| The simple value or float of major type 7 whose head is at byte `i`, its argument `argument`,
+  and ends before byte `after`.
+def readSimple: Array(UInt8), int, int, int -> Read = { bytes, i, argument, after ->
+  def info = int.bitAnd(byteAt(bytes, i), 31)
+
+  if info == 25
+    then #read(#float(halfOf(argument)), after)
+    else if info == 26
+      then #read(#float(singleOf(argument)), after)
+      else if info == 27
+        then #read(#float(doubleOf(argument)), after)
+        else if info == 24 and argument < 32
+          then #failed(i, "The simple value {argument} must be written in the initial byte")
+          else #read(simpleOf(argument), after)
+}
+
+--| The simple value `n`.
+def simpleOf: int -> Cbor = { n ->
+  match n
+    | 20 -> #bool(false)
+    | 21 -> #bool(true)
+    | 22 -> #null
+    | 23 -> #undefined
+    | _ -> #simple(n)
+}
+
+-- Indefinite lengths ------------------------------------------------------------------------------
+
+--| The break code, which ends an item of indefinite length.
+def breakCode: int = 255
+
+--| The item of indefinite length and major type `major` whose initial byte is at `i`.
+def readIndefinite: Array(UInt8), int, int, int, int -> Read = { bytes, i, major, after, depth ->
+  match major
+    | 2 -> bytesItem(readChunks(bytes, after, 2, []))
+    | 3 -> textItem(i, readChunks(bytes, after, 3, []))
+    | 4 -> readItemsUntilBreak(bytes, after, depth, [])
+    | 5 -> readPairsUntilBreak(bytes, after, depth, [])
+    | 7 -> #failed(i, "A break code ends only an item of indefinite length")
+    | _ -> #failed(i, "An item of major type {major} can't have an indefinite length")
+}
+
+--| The chunks of a string of indefinite length and major type `major` from byte `i` on, up to its
+  break code, after `chunks`, which hold those before, last first. Each chunk is a string of the
+  same major type, of definite length.
+def readChunks
+  : Array(UInt8), int, int, list(Array(UInt8)) -> ReadBytes
+  = { bytes, i, major, chunks ->
+    if byteAt(bytes, i) == breakCode
+      then #bytes(array.fromList(list.flatMap(list.reverse(chunks), array.toList)), i + 1)
+      else match readHead(bytes, i)
+        | #head(major = m, argument = length, after = after) ->
+          if m != major
+            then #failed(
+              i
+              "A chunk of a string of indefinite length must be a string of the same type"
+            )
+            else match readString(bytes, i, length, after)
+              | #bytes(chunk, end) -> readChunks(bytes, end, major, [chunk, ...chunks])
+              | #failed(at, message) -> #failed(at, message)
+        | #indefinite(major = _, after = _) -> #failed(
+          i
+          "A chunk of a string of indefinite length must have a definite length"
+        )
+        | #failed(at, message) -> #failed(at, message)
+  }
+
+--| The items of an array of indefinite length from byte `i` on, up to its break code.
+def readItemsUntilBreak: Array(UInt8), int, int, list(Cbor) -> Read = { bytes, i, depth, items ->
+  if byteAt(bytes, i) == breakCode
+    then #read(#array(list.reverse(items)), i + 1)
+    else match readItem(bytes, i, depth + 1)
+      | #read(item, after) -> readItemsUntilBreak(bytes, after, depth, [item, ...items])
+      | #failed(at, message) -> #failed(at, message)
+}
+
+--| The pairs of a map of indefinite length from byte `i` on, up to its break code.
+def readPairsUntilBreak
+  : Array(UInt8), int, int, list((Cbor, Cbor)) -> Read
+  = { bytes, i, depth, pairs ->
+    if byteAt(bytes, i) == breakCode
+      then mapOf(i + 1, list.reverse(pairs))
+      else match readPair(bytes, i, depth)
+        | #pair(pair, after) -> readPairsUntilBreak(bytes, after, depth, [pair, ...pairs])
+        | #failed(at, message) -> #failed(at, message)
+  }
+
+-- Decoding ----------------------------------------------------------------------------------------
+
+--| The tag 55799, which says only that what it tags is CBOR.
+def selfDescribed: int = 55799
+
+--| The CBOR item `bytes` hold, or an `#invalidCbor` that says where they stop being CBOR and why.
+  The bytes are one item, with nothing after it: `cbor.decode(Array[131, 1, 2, 3])` is
+  `#some(#array([#int(1), #int(2), #int(3)]))`. A tag 55799 around the whole item is removed.
+export def decode: Array(UInt8) -> #some(Cbor) | CborError = { bytes ->
+  match readItem(bytes, 0, 0)
+    | #read(item, after) ->
+      if after < array.length(bytes)
+        then #invalidCbor(
+          position = after
+          message = "Expected the end of the bytes after the item"
+        )
+        else #some(withoutSelfDescription(item))
+    | #failed(at, message) -> #invalidCbor(position = at, message = message)
+}
+
+--| `item`, without the tag 55799 around it.
+def withoutSelfDescription: Cbor -> Cbor = {
+  | #tag(number, inner) -> (if number == selfDescribed then inner else #tag(number, inner))
+  | other -> other
+}
+
+--| What [`decode`] said, as text: the item's diagnostic notation, or where the bytes stop being CBOR
+  and why.
+export def describe: (#some(Cbor) | CborError) -> string = {
+  | #some(item) -> diagnostic(item)
+  | #invalidCbor(e) -> "Not CBOR at byte {e.position}: {e.message}"
+}
