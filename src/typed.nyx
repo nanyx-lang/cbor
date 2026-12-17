@@ -1,0 +1,406 @@
+-- Part of the module cbor, which cbor.nyx starts: its decoders, which read a `Cbor` item into a
+-- type of your own, and the `Encoder` type, whose encoders are in encode.nyx.
+@partial export module cbor
+
+-- Decoding --------------------------------------------------------------------------------------
+
+--| One step on the way from the root of an item to a part of it: the value of a map under this
+  text key, the value under any other key, or the item of an array at this index, counting from 0.
+export type PathStep = #field(string) | #key(Cbor) | #index(int)
+
+--| Why a decoder read no value: `#doesNotFit`, with the path from the root of the item to the part
+  that didn't fit, each step in turn (empty for the root itself), and what was wrong with it.
+export type DecodeError = #doesNotFit(path: list(PathStep), message: string)
+
+--| Why [`encode`] wrote no bytes: `#cannotEncode`, with the path from the value's root to a part of
+  it that can't be written as CBOR, a function or a nominal type, and why.
+export type EncodeError = #cannotEncode(path: list(PathStep), message: string)
+
+--| What reading a value gives: the value, or the path to what didn't fit and why.
+type Decoded(a) = #some(a) | #failed(list(PathStep), string)
+
+--| What reads an `a` from a [`Cbor`] item, or says why it can't. The decoders here make one,
+  [`decoderFor`] makes one for any type by walking it, and [`decodeWith`] and [`decodeItemWith`]
+  run one. A missing key of a map is the decoder's to read too: only [`optional`] reads one, as
+  `#none`.
+export type Decoder(a) = private (run: Cbor -> Decoded(a), absent: #some(a) | #none)
+
+--| What `decoder` reads from `item`, or the path to what didn't fit, from `item`, and why.
+def runOn: Decoder(a), Cbor -> Decoded(a) = { decoder, item ->
+  def run = decoder.run
+  run(item)
+}
+
+--| The decoder that runs `run`, and reads a missing key as nothing.
+def decoderOf: (Cbor -> Decoded(a)) -> Decoder(a) = { run ->
+  Decoder(run = run, absent = #none)
+}
+
+--| What `item` is, as a message names it: `found a text string`.
+def kindOf: Cbor -> string = {
+  | #int(_) -> "an integer"
+  | #bigUnsigned(_) -> "an integer"
+  | #bigNegative(_) -> "an integer"
+  | #bytes(_) -> "a byte string"
+  | #text(_) -> "a text string"
+  | #array(_) -> "an array"
+  | #map(_) -> "a map"
+  | #tag(n, _) -> "an item tagged {n}"
+  | #float(_) -> "a float"
+  | #bool(_) -> "a boolean"
+  | #null -> "null"
+  | #undefined -> "undefined"
+  | #simple(n) -> "the simple value {n}"
+}
+
+--| The failure for `item`, where `expected` was expected.
+def mismatch: string, Cbor -> Decoded(a) = { expected, item ->
+  #failed([], "Expected {expected}, found {kindOf(item)}")
+}
+
+def stringOf: Cbor -> Decoded(string) = {
+  | #text(s) -> #some(s)
+  | other -> mismatch("a text string", other)
+}
+
+--| Reads a text string.
+export def string: Decoder(string) = decoderOf(stringOf)
+
+def bytesOf: Cbor -> Decoded(Array(UInt8)) = {
+  | #bytes(b) -> #some(b)
+  | other -> mismatch("a byte string", other)
+}
+
+--| Reads a byte string.
+export def bytes: Decoder(Array(UInt8)) = decoderOf(bytesOf)
+
+def intOf: Cbor -> Decoded(int) = {
+  | #int(n) -> #some(n)
+  | #bigUnsigned(n) -> #failed([], "Expected an integer in the range of int, found {n}")
+  | #bigNegative(n) -> #failed(
+    []
+    "Expected an integer in the range of int, found {bigNegativeText(n)}"
+  )
+  | other -> mismatch("an integer", other)
+}
+
+--| Reads an integer in the range of `int`. A float is not an integer, even a whole one.
+export def int: Decoder(int) = decoderOf(intOf)
+
+def floatOf: Cbor -> Decoded(float) = {
+  | #float(x) -> #some(x)
+  | #int(n) -> #some(int.toFloat(n))
+  | other -> mismatch("a number", other)
+}
+
+--| Reads a float of any precision, or an integer as the nearest float.
+export def float: Decoder(float) = decoderOf(floatOf)
+
+def boolOf: Cbor -> Decoded(bool) = {
+  | #bool(b) -> #some(b)
+  | other -> mismatch("a boolean", other)
+}
+
+--| Reads `true` or `false`.
+export def bool: Decoder(bool) = decoderOf(boolOf)
+
+--| Reads any item, as it is: for a part that is read later, or not at all.
+export def item: Decoder(Cbor) = decoderOf({ x -> #some(x) })
+
+--| `items` read by `decoder`, from `index` on, in front of `acc`, last first.
+def decodeItems
+  : Decoder(a), list(Cbor), int, list(a) -> Decoded(list(a))
+  = { decoder, items, index, acc ->
+    match items
+      | [] -> #some(list.reverse(acc))
+      | [x, ...rest] ->
+        match runOn(decoder, x)
+          | #some(y) -> decodeItems(decoder, rest, index + 1, [y, ...acc])
+          | #failed(path, message) -> #failed([#index(index), ...path], message)
+  }
+
+--| Reads an array, each item by `decoder`: `cbor.list(cbor.int)` reads `[1, 2, 3]`.
+export def list: Decoder(a) -> Decoder(list(a)) = { decoder ->
+  decoderOf(
+    {
+      | #array(items) -> decodeItems(decoder, items, 0, [])
+      | other -> mismatch("an array", other)
+    }
+  )
+}
+
+--| `pairs` read by `decoder`, each under a text key, in front of `acc`, last first.
+def decodePairs
+  : Decoder(a), list((Cbor, Cbor)), list((string, a)) -> Decoded(Map(string, a))
+  = { decoder, pairs, acc ->
+    match pairs
+      | [] -> #some(Map.fromList(list.reverse(acc)))
+      | [(#text(name), v), ...rest] ->
+        match runOn(decoder, v)
+          | #some(x) -> decodePairs(decoder, rest, [(name, x), ...acc])
+          | #failed(path, message) -> #failed([#field(name), ...path], message)
+      | [(key, _), ..._] -> #failed(
+        [#key(key)]
+        "Expected a text string as a key, found {kindOf(key)}"
+      )
+  }
+
+--| Reads a map whose keys are text strings as a `Map`, each value by `decoder`: for a map whose keys
+  aren't known ahead, as `{"en": "Hello", "fr": "Bonjour"}`.
+export def dict: Decoder(a) -> Decoder(Map(string, a)) = { decoder ->
+  decoderOf(
+    {
+      | #map(pairs) -> decodePairs(decoder, pairs, [])
+      | other -> mismatch("a map", other)
+    }
+  )
+}
+
+--| Reads `null` and `undefined` as `#none`, and anything else by `decoder`, as `#some`. A key that
+  [`field`] finds missing reads as `#none` too.
+export def optional: Decoder(a) -> Decoder(#some(a) | #none) = { decoder ->
+  def run = {
+    | #null -> #some(#none)
+    | #undefined -> #some(#none)
+    | other ->
+      match runOn(decoder, other)
+        | #some(x) -> #some(#some(x))
+        | #failed(path, message) -> #failed(path, message)
+  }
+
+  Decoder(run = run, absent = #some(#none))
+}
+
+--| The value under `key` in `pairs`, the first of that key, or `#notFound`:
+  `cbor.member(pairs, #text("name"))` for the map `#map(pairs)`.
+export def member: list((Cbor, Cbor)), Cbor -> #some(Cbor) | #notFound = { pairs, key ->
+  match list.find(pairs, { pair -> pair.0 == key })
+    | #some(_, v) -> #some(v)
+    | #notFound -> #notFound
+}
+
+--| Reads the value under `key` of a map by `decoder`, with `step` naming it in a path.
+def fieldUnder: Cbor, PathStep, string, Decoder(a) -> Decoder(a) = { key, step, shown, decoder ->
+  def missing = match decoder.absent
+    | #some(x) -> #some(x)
+    | #none -> #failed([step], "Expected the key {shown}, found none")
+
+  decoderOf(
+    {
+      | #map(pairs) ->
+        match member(pairs, key)
+          | #some(v) ->
+            match runOn(decoder, v)
+              | #some(x) -> #some(x)
+              | #failed(path, message) -> #failed([step, ...path], message)
+          | #notFound -> missing
+      | other -> mismatch("a map", other)
+    }
+  )
+}
+
+--| Reads the value under the text key `name` of a map by `decoder`. A missing key is an error, but
+  for a decoder that reads one as a value, as [`optional`] does.
+export def field: string, Decoder(a) -> Decoder(a) = { name, decoder ->
+  fieldUnder(#text(name), #field(name), "'{name}'", decoder)
+}
+
+--| Reads the value under the integer key `key` of a map by `decoder`, as protocols that save bytes
+  write their keys: `cbor.intField(1, cbor.int)`. A missing key is an error, but for a decoder that
+  reads one as a value, as [`optional`] does.
+export def intField: int, Decoder(a) -> Decoder(a) = { key, decoder ->
+  fieldUnder(#int(key), #key(#int(key)), "{key}", decoder)
+}
+
+--| Reads an item tagged `number` by reading what it tags by `decoder`: `cbor.tagged(1, cbor.int)`
+  reads `1(1700000000)`. An item without the tag, or with another, is an error.
+export def tagged: int, Decoder(a) -> Decoder(a) = { number, decoder ->
+  decoderOf(
+    {
+      | #tag(n, inner) ->
+        if n == number
+          then runOn(decoder, inner)
+          else mismatch("an item tagged {number}", #tag(n, inner))
+      | other -> mismatch("an item tagged {number}", other)
+    }
+  )
+}
+
+--| The `Instant` that `seconds` since the Unix epoch, 1970-01-01T00:00:00Z, stand for, to the
+  nearest nanosecond.
+def instantAt: float -> Instant = { seconds ->
+  Instant.epoch \Instant.plus(float.toInt(seconds * 1000000000.0, #round) * 1ns)
+}
+
+def instantOf: Cbor -> Decoded(Instant) = {
+  | #tag(1, #int(n)) -> #some(Instant.epoch \Instant.plus(n * 1s))
+  | #tag(1, #float(x)) -> #some(instantAt(x))
+  | #tag(0, #text(s)) ->
+    match Instant.fromIsoString(s)
+      | #some(at) -> #some(at)
+      | _ -> #failed([], "Expected a date and time as RFC 3339 writes it, found \"{s}\"")
+  | other -> mismatch("a date and time, tagged 0 or 1", other)
+}
+
+--| Reads a date and time as RFC 8949 writes it: tagged 1, as seconds since the Unix epoch, whole or
+  a float, or tagged 0, as RFC 3339 text, `0("2013-03-21T20:04:00Z")`.
+export def instant: Decoder(Instant) = decoderOf(instantOf)
+
+--| The decoder that reads `x` from any item, whatever it is.
+export def succeed: a -> Decoder(a) = { x ->
+  decoderOf({ _ -> #some(x) })
+}
+
+--| The decoder that reads no value, but fails with `message`: for an item that is the right kind
+  but not one of those allowed, as an unknown tag.
+export def fail: string -> Decoder(a) = { message ->
+  decoderOf({ _ -> #failed([], message) })
+}
+
+--| Reads a value by `decoder`, then gives `f` of it. A key `decoder` reads as missing is `f` of
+  what it reads it as.
+export def convert: [c] Decoder(a), ([c] a -> b) -> Decoder(b) = { decoder, f ->
+  def run = { x ->
+    match runOn(decoder, x)
+      | #some(y) -> #some(f(y))
+      | #failed(path, message) -> #failed(path, message)
+  }
+
+  def absent = match decoder.absent
+    | #some(x) -> #some(f(x))
+    | #none -> #none
+
+  Decoder(run = run, absent = absent)
+}
+
+--| Reads a value by `decoder`, then reads the same item again by the decoder `next` makes of what
+  the first read: for an item whose shape depends on part of it, as a tagged union's does on its tag.
+export def andThen: Decoder(a), (a -> Decoder(b)) -> Decoder(b) = { decoder, next ->
+  decoderOf(
+    { x ->
+      match runOn(decoder, x)
+        | #some(y) -> runOn(next(y), x)
+        | #failed(path, message) -> #failed(path, message)
+    }
+  )
+}
+
+--| The failure of `failures` with the longest path, the one that got furthest into the item, or the
+  first of those that tie.
+def furthest
+  : list((list(PathStep), string)), (list(PathStep), string) -> Decoded(a)
+  = { failures, best ->
+    match failures
+      | [] -> #failed(best.0, best.1)
+      | [failure, ...rest] -> furthest(
+        rest
+        if list.length(failure.0) > list.length(best.0) then failure else best
+      )
+  }
+
+--| `x` read by the first of `decoders` that reads it, with `failures` those before that didn't,
+  last first.
+def firstOf
+  : list(Decoder(a)), Cbor, list((list(PathStep), string)) -> Decoded(a)
+  = { decoders, x, failures ->
+    match decoders
+      | [] ->
+        match list.reverse(failures)
+          | [] -> #failed([], "Expected an item one of no decoders reads, found {kindOf(x)}")
+          | [first, ...rest] -> furthest(rest, first)
+      | [decoder, ...rest] ->
+        match runOn(decoder, x)
+          | #some(y) -> #some(y)
+          | #failed(path, message) -> firstOf(rest, x, [(path, message), ...failures])
+  }
+
+--| Reads an item by the first of `decoders` that reads it. When none does, the error is the one
+  that got furthest into the item, the first of those that tie.
+export def oneOf: list(Decoder(a)) -> Decoder(a) = { decoders ->
+  decoderOf({ x -> firstOf(decoders, x, []) })
+}
+
+--| The keywords of a [`record`] block: `try` reads the item by a decoder, and `return` gives the
+  value the block reads.
+export context DecodeRecord = (
+  --| Reads the item by the decoder, and goes on with what it read.
+  try: [c] (Decoder(a), ([c] a -> Decoder(b))) -> Decoder(b)
+  --| The value the block reads.
+  return: a -> Decoder(a)
+)
+
+--| A decoder written as a block that reads an item a part at a time: each `try` reads it by a
+  decoder, usually a [`field`], and `return` says what the block reads from what they read.
+
+  ```nanyx fragment
+  def user: cbor.Decoder(User) = cbor.record {
+    def name = try cbor.field("name", cbor.string)
+    def age = try cbor.field("age", cbor.int)
+    return User(name = name, age = age)
+  }
+  ```
+
+  The first `try` that fails ends the block with its error.
+export def record: [c] ([DecodeRecord, c] () -> Decoder(b)) -> Decoder(b) = { block ->
+  use DecodeRecord(try = { decoder, next -> andThen(decoder, next) }, return = succeed) in block()
+}
+
+--| What `decoder` reads from `x`, or a [`DecodeError`] with the path to what didn't fit, and why.
+export def decodeItemWith: Cbor, Decoder(a) -> #some(a) | DecodeError = { x, decoder ->
+  match runOn(decoder, x)
+    | #some(y) -> #some(y)
+    | #failed(path, message) -> #doesNotFit(path = path, message = message)
+}
+
+--| What `decoder` reads from the CBOR `bytes`, or why it reads nothing: an `#invalidCbor` for bytes
+  that aren't CBOR, which says where, or a [`DecodeError`] for an item that doesn't fit.
+export def decodeWith
+  : Array(UInt8), Decoder(a) -> #some(a) | DecodeError | CborError
+  = { b, decoder ->
+    match decodeItem(b)
+      | #some(x) -> decodeItemWith(x, decoder)
+      | #invalidCbor(e) -> #invalidCbor(e)
+  }
+
+--| `steps` as a path is written: a text key by its name, after a `.` but at the start, and any
+  other key and an index in brackets, as `users[2].age` or `claims[1]`. The root is `""`.
+export def pathText: list(PathStep) -> string = { steps ->
+  string.concat(
+    list.mapIndexed(
+      steps
+      {
+        | 0, #field(name) -> name
+        | _, #field(name) -> ".{name}"
+        | _, #key(key) -> "[{diagnostic(key)}]"
+        | _, #index(i) -> "[{i}]"
+      }
+    )
+  )
+}
+
+--| `e` as a message writes it. A [`DecodeError`] or an [`EncodeError`] is its path, then what was
+  wrong there, as `users[2].age: Expected an integer, found a text string`, or only what was wrong
+  for the root. A [`CborError`] is what was wrong, then at which byte.
+export def describe: (DecodeError | EncodeError | CborError) -> string = {
+  | #doesNotFit(e) -> located(e.path, e.message)
+  | #cannotEncode(e) -> located(e.path, e.message)
+  | #invalidCbor(e) -> "{e.message}, at byte {e.position}"
+}
+
+--| `message`, after the path it is at, but at the root.
+def located: list(PathStep), string -> string = { path, message ->
+  match path
+    | [] -> message
+    | steps -> "{pathText(steps)}: {message}"
+}
+
+-- Encoding --------------------------------------------------------------------------------------
+
+--| What writes an `a` as a [`Cbor`] item: any function that does. The encoders that build one are
+  in the module `nanyx.cbor/encode`.
+export type Encoder(a) = a -> Cbor
+
+--| `x` as CBOR bytes, written by `encoder` and encoded as [`encodeItem`] encodes.
+export def encodeWith: a, Encoder(a) -> Array(UInt8) = { x, encoder ->
+  encodeItem(encoder(x))
+}

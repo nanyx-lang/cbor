@@ -16,9 +16,10 @@ def items = list.map(
   }
 )
 
-def bytes = cbor.encode(#array(items))
+def bytes = cbor.encodeItem(#array(items))
 println("{array.length(bytes)} bytes")
 
-match cbor.decode(bytes)
+match cbor.decodeItem(bytes)
   | #some(#array(read)) -> println("{list.length(read)} items, the same: {read == items}")
-  | other -> println(cbor.describe(other))
+  | #some(other) -> println("read {cbor.diagnostic(other)}")
+  | failure -> println(cbor.describe(failure))

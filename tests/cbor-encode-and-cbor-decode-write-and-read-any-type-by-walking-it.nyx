@@ -1,0 +1,99 @@
+-- cbor.encode writes a value of any type by walking its type, and cbor.decode reads it back
+::install nanyx.cbor ./nanyx.cbor
+
+import nanyx.cbor/cbor as cbor
+
+type Shape = #circle(float) | #rect(width: float, height: float) | #empty
+
+type Key = (
+  @cbor(key = 1)
+  kind: int
+  @cbor(key = -1)
+  curve: string
+  @cbor(name = "x-coordinate")
+  x: Array(UInt8)
+  @json(name = "use")
+  usage: #some(string) | #none
+)
+
+type Stamped = (
+  @cbor(tag = 1)
+  at: int
+)
+
+type Event = (
+  name: string
+  @cbor(tag = 1)
+  at: int
+  shapes: list(Shape)
+  point: (int, int)
+  sizes: (small: Int8, big: UInt64, tiny: Float32)
+  labels: Map(string, int)
+  extra: cbor.Cbor
+  note: #some(string) | #none
+)
+
+def show = { (bytes: Array(UInt8)) ->
+  match cbor.decodeItem(bytes)
+    | #some(item) -> println(cbor.diagnostic(item))
+    | failure -> println(cbor.describe(failure))
+}
+
+def key = Key(kind = 2, curve = "P-256", x = Array[1, 2, 3], usage = #none)
+
+match cbor.encode(key)
+  | #some(bytes) ->
+    show(bytes)
+
+    match cbor.decode(type Key, bytes)
+      | #some(read) -> println("read back the same: {read == key}")
+      | failure -> println(cbor.describe(failure))
+  | failure -> println(cbor.describe(failure))
+
+def huge: UInt64 = 18446744073709551615
+
+def event = Event(
+  name = "launch"
+  at = 1700000000
+  shapes = [#circle(1.5), #rect(width = 2.0, height = 0.5), #empty]
+  point = (3, -4)
+  sizes = (small = -5, big = huge, tiny = 0.25)
+  labels = Map.fromList([("a", 1)])
+  extra = #tag(32, #text("https://nanyx.dev"))
+  note = #none
+)
+
+match cbor.encode(event)
+  | #some(bytes) ->
+    show(bytes)
+
+    match cbor.decode(type Event, bytes)
+      | #some(read) -> println("read back the same: {read == event}")
+      | failure -> println(cbor.describe(failure))
+  | failure -> println(cbor.describe(failure))
+
+-- A field tagged with @cbor(tag = n) is read with or without its tag.
+match cbor.decode(type Stamped, cbor.encodeItem(#map([(#text("at"), #int(5))])))
+  | #some(read) -> println("untagged: {read.at}")
+  | failure -> println(cbor.describe(failure))
+
+-- What doesn't fit says where.
+def wrong = #map(
+  [(#int(1), #text("two")), (#int(-1), #text("P-256")), (#text("x-coordinate"), #bytes(Array[]))]
+)
+
+match cbor.decode(type Key, cbor.encodeItem(wrong))
+  | #some(_) -> println("read")
+  | failure -> println(cbor.describe(failure))
+
+match cbor.decode(type list(Shape), cbor.encodeItem(#array([#text("empty"), #text("square")])))
+  | #some(_) -> println("read")
+  | failure -> println(cbor.describe(failure))
+
+match cbor.decode(type Int8, cbor.encodeItem(#int(300)))
+  | #some(_) -> println("read")
+  | failure -> println(cbor.describe(failure))
+
+match cbor.encode({ (x: int) -> x })
+  | #some(_) -> println("written")
+  | failure -> println(cbor.describe(failure))

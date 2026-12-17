@@ -1,10 +1,12 @@
--- cbor.decode says at which byte the bytes stop being CBOR, and why
+-- cbor.decodeItem says at which byte the bytes stop being CBOR, and why
 ::install nanyx.cbor ./nanyx.cbor
 
 import nanyx.cbor/cbor as cbor
 
 def show = { (bytes: list(int)) ->
-  println(cbor.describe(cbor.decode(array.fromList(list.map(bytes, UInt8.fromInt)))))
+  match cbor.decodeItem(array.fromList(list.map(bytes, UInt8.fromInt)))
+    | #some(item) -> println(cbor.diagnostic(item))
+    | failure -> println(cbor.describe(failure))
 }
 
 show([])

@@ -1,25 +1,33 @@
---| CBOR, the Concise Binary Object Representation of RFC 8949: bytes read into a [`Cbor`] value,
-  and a value written back out as bytes.
+--| CBOR, the Concise Binary Object Representation of RFC 8949: bytes read into a [`Cbor`] item,
+  and an item written back out as bytes; and values of your own types read and written as CBOR.
 
-  [`decode`] reads bytes into a `Cbor`, or says at which byte they stop being CBOR and why, as a
-  [`CborError`]. [`encode`] writes a value in CBOR's preferred serialization: each integer, length
-  and tag in its shortest head, and each float in the shortest of half, single and double precision
-  that keeps its value. [`encodeDeterministic`] also sorts each map's keys by their encoded bytes,
-  as RFC 8949's core deterministic encoding does, so that equal values give equal bytes.
-  [`diagnostic`] writes a value in RFC 8949's diagnostic notation, `[1, "two", h'03']`, for tests
-  and messages. A program names `nanyx.cbor` in its manifest's `dependencies`, or a script in an
-  `::install` line, and imports it as `import nanyx.cbor/cbor as cbor`.
+  [`encode`] writes a value of any type as CBOR bytes, and [`decode`] reads one back, by walking the
+  type, with no encoder or decoder written for it: `cbor.decode(type User, bytes)`. A type is
+  written in the same shape `nanyx.json` writes it in, and a record's field can take a
+  `@cbor(key = 1)`, `@cbor(name = "...")` or `@cbor(tag = 1)` attribute. To write or read a type
+  another way, build an [`Encoder`] or a [`Decoder`] from smaller ones, and run it with
+  [`encodeWith`] or [`decodeWith`]. A program names `nanyx.cbor` in its manifest's `dependencies`,
+  or a script in an `::install` line, and imports it as `import nanyx.cbor/cbor as cbor`.
 
-  A tag is read as `#tag(number, value)` and left for the program to interpret: what tag 1 or tag 37
-  means is up to the reader, so [`decode`] doesn't guess. The one tag it removes is 55799, which
-  only says that what follows is CBOR, when it wraps the whole of the bytes.
+  [`decodeItem`] reads bytes into a `Cbor` item, or says at which byte they stop being CBOR and why,
+  as a [`CborError`]. [`encodeItem`] writes an item in CBOR's preferred serialization: each integer,
+  length and tag in its shortest head, and each float in the shortest of half, single and double
+  precision that keeps its value. [`encodeItemDeterministic`] also sorts each map's keys by their
+  encoded bytes, as RFC 8949's core deterministic encoding does, so that equal items give equal
+  bytes. [`diagnostic`] writes an item in RFC 8949's diagnostic notation, `[1, "two", h'03']`, for
+  tests and messages.
 
-  [`decode`] reads every well-formed item, indefinite lengths included, and joins the chunks of an
-  indefinite-length string. It refuses text that isn't UTF-8, a map with the same key twice, and
+  A tag is read as `#tag(number, item)` and left for the program to interpret: what tag 1 or tag 37
+  means is up to the reader, so [`decodeItem`] doesn't guess, and decoders such as [`instant`] and
+  [`tagged`] read the tags a program expects. The one tag it removes is 55799, which only says that
+  what follows is CBOR, when it wraps the whole of the bytes.
+
+  [`decodeItem`] reads every well-formed item, indefinite lengths included, and joins the chunks of
+  an indefinite-length string. It refuses text that isn't UTF-8, a map with the same key twice, and
   nesting deeper than 512 items, and checks a length against the bytes left before it reads them,
   so a few bytes that claim a string of 2^64 bytes are an error, not an attempt to read one.
 
-  Each function calls itself in tail position along an array or a map, so a value of any length is
+  Each function calls itself in tail position along an array or a map, so an item of any length is
   read and written in time in proportion to its size. Only nesting takes stack.
 @partial export module cbor
 
@@ -34,7 +42,7 @@ import nanyx/string
   - `#array` holds its items, and `#map` its pairs of key and value in the order they are read. A key
     can be any item.
   - `#tag(number, item)` is `item` tagged with `number`, which reads it with a meaning of its own.
-    Tag numbers aren't negative, and [`decode`] refuses one of 2^63 or more, which no tag uses.
+    Tag numbers aren't negative, and [`decodeItem`] refuses one of 2^63 or more, which no tag uses.
   - `#float` is a float of any precision: a half or a single is widened to a `float`, which holds
     its value exactly.
   - `#bool`, `#null` and `#undefined` are CBOR's simple values 20 to 23, and `#simple(n)` any other.
@@ -53,7 +61,7 @@ export type Cbor =
   | #undefined
   | #simple(int)
 
---| Why [`decode`] read no item: `#invalidCbor`, with the byte the problem is at, counting from 0,
+--| Why [`decodeItem`] read no item: `#invalidCbor`, with the byte the problem is at, counting from 0,
   and what it found there.
 export type CborError = #invalidCbor(position: int, message: string)
 
@@ -74,7 +82,7 @@ type Head =
   | #indefinite(major: int, after: int)
   | #failed(int, string)
 
---| How deep items may nest before [`decode`] stops: deep enough for any document a person would
+--| How deep items may nest before [`decodeItem`] stops: deep enough for any document a person would
   write, and shallow enough that hostile bytes can't run the stack out.
 def maxDepth: int = 512
 
@@ -135,7 +143,7 @@ def byteCount: int -> string = { count ->
 --| `bits`, the bits of an `int` read as an unsigned number of 2^63 or more.
 def unsignedOf: int -> UInt64 = { bits ->
   def top: UInt64 = 9223372036854775808
-  UInt64.fromInt(int.bitAnd(bits, int.maxValue)) + top
+  UInt64.fromInt(int.bitAnd(bits, 9223372036854775807)) + top
 }
 
 --| The item at byte `i`, `depth` items deep.
@@ -238,7 +246,7 @@ def readPairs
   : Array(UInt8), int, int, int, list((Cbor, Cbor)) -> Read
   = { bytes, i, count, depth, pairs ->
     if count == 0
-      then mapOf(i, list.reverse(pairs))
+      then checkedMap(i, list.reverse(pairs))
       else match readPair(bytes, i, depth)
         | #pair(pair, after) -> readPairs(bytes, after, count - 1, depth, [pair, ...pairs])
         | #failed(at, message) -> #failed(at, message)
@@ -262,7 +270,7 @@ def valueOf: Cbor, Read -> ReadPair = { key, read ->
 }
 
 --| The map of `pairs`, which ends before byte `after`, unless a key is in it twice.
-def mapOf: int, list((Cbor, Cbor)) -> Read = { after, pairs ->
+def checkedMap: int, list((Cbor, Cbor)) -> Read = { after, pairs ->
   match firstRepeated(list.map(pairs, { pair -> pair.0 }), Set.empty, [])
     | #some(key) -> #failed(after, "A map holds the key {diagnostic(key)} twice")
     | #none -> #read(#map(pairs), after)
@@ -375,7 +383,7 @@ def readPairsUntilBreak
   : Array(UInt8), int, int, list((Cbor, Cbor)) -> Read
   = { bytes, i, depth, pairs ->
     if byteAt(bytes, i) == breakCode
-      then mapOf(i + 1, list.reverse(pairs))
+      then checkedMap(i + 1, list.reverse(pairs))
       else match readPair(bytes, i, depth)
         | #pair(pair, after) -> readPairsUntilBreak(bytes, after, depth, [pair, ...pairs])
         | #failed(at, message) -> #failed(at, message)
@@ -387,9 +395,9 @@ def readPairsUntilBreak
 def selfDescribed: int = 55799
 
 --| The CBOR item `bytes` hold, or an `#invalidCbor` that says where they stop being CBOR and why.
-  The bytes are one item, with nothing after it: `cbor.decode(Array[131, 1, 2, 3])` is
+  The bytes are one item, with nothing after it: `cbor.decodeItem(Array[131, 1, 2, 3])` is
   `#some(#array([#int(1), #int(2), #int(3)]))`. A tag 55799 around the whole item is removed.
-export def decode: Array(UInt8) -> #some(Cbor) | CborError = { bytes ->
+export def decodeItem: Array(UInt8) -> #some(Cbor) | CborError = { bytes ->
   match readItem(bytes, 0, 0)
     | #read(item, after) ->
       if after < array.length(bytes)
@@ -405,11 +413,4 @@ export def decode: Array(UInt8) -> #some(Cbor) | CborError = { bytes ->
 def withoutSelfDescription: Cbor -> Cbor = {
   | #tag(number, inner) -> (if number == selfDescribed then inner else #tag(number, inner))
   | other -> other
-}
-
---| What [`decode`] said, as text: the item's diagnostic notation, or where the bytes stop being CBOR
-  and why.
-export def describe: (#some(Cbor) | CborError) -> string = {
-  | #some(item) -> diagnostic(item)
-  | #invalidCbor(e) -> "Not CBOR at byte {e.position}: {e.message}"
 }

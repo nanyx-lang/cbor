@@ -1,0 +1,655 @@
+-- Part of the module cbor, which cbor.nyx starts: encoding and decoding any type by walking its
+-- description, with no encoder or decoder written for it.
+@partial export module cbor
+
+-- Attributes --------------------------------------------------------------------------------------
+
+--| The value of the argument `argument` of the first attribute named `name` in `attributes`.
+def attributeArgument
+  : list(name: string, arguments: list((string, string))), string, string -> #some(string) | #none
+  = { attributes, name, argument ->
+    def found =
+      attributes
+        \list.filter { at -> at.name == name }
+        \list.flatMap { at -> at.arguments }
+        \list.filter { arg -> arg.0 == argument }
+
+    match found
+      | [(_, v), ..._] -> #some(v)
+      | [] -> #none
+  }
+
+--| The key a record's field is written under: the integer of a `@cbor(key = 1)` attribute written
+  before it, the text of a `@cbor(name = "...")` one, or of a `@json(name = "...")` one, so that a
+  type written for JSON keeps its keys, or else the field's name.
+def keyOf
+  : string, list(name: string, arguments: list((string, string))) -> Cbor
+  = { name, attributes ->
+    match attributeArgument(attributes, "cbor", "key")
+      | #some(text) ->
+        match int.fromString(text)
+          | #some(n) -> #int(n)
+          | #invalidInt -> #text(text)
+      | #none ->
+        match attributeArgument(attributes, "cbor", "name")
+          | #some(renamed) -> #text(renamed)
+          | #none ->
+            match attributeArgument(attributes, "json", "name")
+              | #some(renamed) -> #text(renamed)
+              | #none -> #text(name)
+  }
+
+--| The step a path takes to the value under `key`.
+def stepOf: Cbor -> PathStep = {
+  | #text(name) -> #field(name)
+  | key -> #key(key)
+}
+
+--| The tag number of a `@cbor(tag = 1)` attribute written before a field, which its value is
+  tagged with.
+def tagOfField
+  : list(name: string, arguments: list((string, string))) -> #some(int) | #none
+  = { attributes ->
+    match attributeArgument(attributes, "cbor", "tag")
+      | #some(text) ->
+        match int.fromString(text)
+          | #some(n) -> (if n >= 0 then #some(n) else #none)
+          | #invalidInt -> #none
+      | #none -> #none
+  }
+
+--| `x`, tagged with `tag` when there is one.
+def taggedWith: (#some(int) | #none), Cbor -> Cbor = { tag, x ->
+  match tag
+    | #some(n) -> #tag(n, x)
+    | #none -> x
+}
+
+--| `x` without the tag `tag` around it, when it has it.
+def untagged: (#some(int) | #none), Cbor -> Cbor = { tag, x ->
+  match (tag, x)
+    | (#some(n), #tag(m, inner)) -> (if n == m then inner else x)
+    | _ -> x
+}
+
+--| Whether the fields named `names` are a tuple's: `0`, `1` and so on, in order.
+def isTuple: list(string) -> bool = { names ->
+  not list.isEmpty(names) and list.all(
+    list.mapIndexed(names, { i, name -> name == "{i}" })
+    { same -> same }
+  )
+}
+
+--| Whether the cases named `names` are an option's: `#some` and `#none`.
+def isOption: list(string) -> bool = { names ->
+  list.sort(names) == ["none", "some"]
+}
+
+--| The module this file is part of, as a type's description names it: a `Cbor` value is written as
+  itself, not as a tag union.
+def cborModule: string = match type Cbor
+  | #union(u) -> u.module
+  | else -> ""
+
+--| Whether the union named `name` in `module` is [`Cbor`].
+def isCbor: string, string -> bool = { name, module ->
+  module == cborModule and (name == "Cbor" or string.endsWith(name, ".Cbor"))
+}
+
+-- Writing a value of any type -------------------------------------------------------------------
+
+--| What writing a part of a value gives: the item, or the path to what can't be written and why.
+type Written = #some(Cbor) | #failed(list(PathStep), string)
+
+--| Each of `results` that has a value, in order, in front of `acc`, last first, or the first
+  failure: what writing the parts of a value gives.
+def allOf
+  : list(#some(b) | #skip | #failed(list(PathStep), string)),
+    list(b)
+    -> #some(list(b)) | #failed(list(PathStep), string)
+  = { results, acc ->
+    match results
+      | [] -> #some(list.reverse(acc))
+      | [#some(x), ...rest] -> allOf(rest, [x, ...acc])
+      | [#skip, ...rest] -> allOf(rest, acc)
+      | [#failed(path, message), ..._] -> #failed(path, message)
+  }
+
+--| `written`, with `step` in front of its path when it failed, or the value made of it by `f`.
+def stepped
+  : PathStep, Written, (Cbor -> b) -> #some(b) | #failed(list(PathStep), string)
+  = { step, written, f ->
+    match written
+      | #some(x) -> #some(f(x))
+      | #failed(path, message) -> #failed([step, ...path], message)
+  }
+
+--| `items`, of the type `t`, each written, as an array.
+def arrayToCbor: list(a), Type(a) -> Written = { items, t ->
+  match allOf(list.mapIndexed(items, { i, x -> stepped(#index(i), toCbor(x, t), { y -> y }) }), [])
+    | #some(ys) -> #some(#array(ys))
+    | #failed(path, message) -> #failed(path, message)
+}
+
+--| `m`, whose keys are of the type `key` and values of the type `item`, as a map.
+def mapToCbor: Map(k, v), Type(k), Type(v) -> Written = { m, key, item ->
+  def pairs = list.map(
+    Map.toList(m)
+    { pair ->
+      match toCbor(pair.0, key)
+        | #some(k) -> stepped(stepOf(k), toCbor(pair.1, item), { y -> (k, y) })
+        | #failed(path, message) -> #failed(path, message)
+    }
+  )
+
+  match allOf(pairs, [])
+    | #some(written) -> #some(#map(written))
+    | #failed(path, message) -> #failed(path, message)
+}
+
+--| The byte an integer item from 0 to 255 is.
+def byteOf: Cbor -> #some(UInt8) | #skip = {
+  | #int(n) -> #some(UInt8.fromInt(n))
+  | _ -> #skip
+}
+
+--| `n` as an integer item: as an `int` below 2^63, and as `#bigUnsigned` from there.
+def unsignedItem: UInt64 -> Cbor = { n ->
+  match UInt64.toInt(n)
+    | #some(i) -> #int(i)
+    | #outOfRange -> #bigUnsigned(n)
+}
+
+--| The case `name` of a [`Cbor`] item whose payload was written, by walking `Cbor`'s own type, as
+  `payload`, as the item it is.
+def asCborItem: string, Cbor -> Cbor = { name, payload ->
+  match (name, payload)
+    | ("map", #array(pairs)) -> #map(list.filterMap(pairs, pairOf))
+    | ("tag", #array([#int(n), inner])) -> #tag(n, inner)
+    | ("bigNegative", #int(n)) -> #bigNegative(UInt64.fromInt(n))
+    | ("bigNegative", #bigUnsigned(n)) -> #bigNegative(n)
+    | ("undefined", _) -> #undefined
+    | ("simple", #int(n)) -> #simple(n)
+    | _ -> payload
+}
+
+--| The pair a two-item array writes.
+def pairOf: Cbor -> #some(Cbor, Cbor) | #skip = {
+  | #array([k, v]) -> #some(k, v)
+  | _ -> #skip
+}
+
+--| The fields of a record `r`'s value `value` written as a map, each under its key, but for a field
+  that is `#none`, which is left out.
+def recordToCbor: a, RecordInfo(a) -> Written = { value, r ->
+  def names = list.map(r.fields, { f -> f.name })
+
+  if isTuple(names) then
+    match allOf(
+      list.mapIndexed(
+        r.fields
+        { i, f -> stepped(#index(i), fieldToCbor(f.get(value), f.type, f.attributes), { y -> y }) }
+      )
+      []
+    )
+      | #some(ys) -> #some(#array(ys))
+      | #failed(path, message) -> #failed(path, message)
+  else
+    match allOf(
+      list.map(
+        r.fields
+        { f ->
+          def key = keyOf(f.name, f.attributes)
+
+          if isNone(f.get(value), f.type)
+            then #skip
+            else stepped(
+              stepOf(key)
+              fieldToCbor(f.get(value), f.type, f.attributes)
+              { y -> (key, y) }
+            )
+        }
+      )
+      []
+    )
+      | #some(pairs) -> #some(#map(pairs))
+      | #failed(path, message) -> #failed(path, message)
+}
+
+--| A field's value `value`, of the type `t`, written, and tagged as its `attributes` say.
+def fieldToCbor
+  : a, Type(a), list(name: string, arguments: list((string, string))) -> Written
+  = { value, t, attributes ->
+    match toCbor(value, t)
+      | #some(x) -> #some(taggedWith(tagOfField(attributes), x))
+      | failure -> failure
+  }
+
+--| Whether `value`, of the type `t`, is the `#none` of an option.
+def isNone: a, Type(a) -> bool = { value, t ->
+  match t
+    | #union(u) ->
+      if not isOption(list.map(u.cases, { c -> c.name })) then false else
+        list.any(
+          u.cases
+          { c ->
+            match c.get(value)
+              | #some(_) -> c.name == "none"
+              | #none -> false
+          }
+        )
+    | else -> false
+}
+
+--| The tag `name` with the payload written `payload`: a map of one pair.
+def tagPayload: string, Cbor -> Cbor = { name, payload ->
+  #map([(#text(name), payload)])
+}
+
+--| A value of the union `u` written: an option as its value or `null`, a [`Cbor`] item as itself,
+  a tag with no payload as its name, and one with a payload as a map of one pair, the payload under
+  the tag's name.
+def unionToCbor: a, UnionInfo(a) -> Written = { value, u ->
+  def names = list.map(u.cases, { c -> c.name })
+
+  def written = list.filterMap(
+    u.cases
+    { c ->
+      match c.get(value)
+        | #some(payload) ->
+          #some(
+            if isCbor(u.name, u.module) then
+              match toCbor(payload, c.type)
+                | #some(x) -> #some(asCborItem(c.name, x))
+                | failure -> failure
+            else if isOption(names) then (if c.name == "none"
+              then #some(#null)
+              else toCbor(payload, c.type)) else
+              match c.type
+                | #unit -> #some(#text(c.name))
+                | else -> stepped(
+                  #field(c.name)
+                  toCbor(payload, c.type)
+                  { y -> tagPayload(c.name, y) }
+                )
+          )
+        | #none -> #skip
+    }
+  )
+
+  match written
+    | [w, ..._] -> w
+    | [] -> #some(#null)
+}
+
+--| `value`, of the type `t`, as a [`Cbor`] item, or the path to a part that can't be written, and
+  why: what [`encode`] writes.
+def toCbor: a, Type(a) -> Written = { value, t ->
+  match t
+    | #int -> #some(#int(value))
+    | #float -> #some(#float(value))
+    | #bool -> #some(#bool(value))
+    | #string -> #some(#text(value))
+    | #char -> #some(#text(char.toString(value)))
+    | #unit -> #some(#null)
+    | #int8 -> #some(#int(Int8.toInt(value)))
+    | #int16 -> #some(#int(Int16.toInt(value)))
+    | #int32 -> #some(#int(Int32.toInt(value)))
+    | #uint8 -> #some(#int(UInt8.toInt(value)))
+    | #uint16 -> #some(#int(UInt16.toInt(value)))
+    | #uint32 -> #some(#int(UInt32.toInt(value)))
+    | #uint64 -> #some(unsignedItem(value))
+    | #float32 -> #some(#float(Float32.toFloat(value)))
+    | #list(elem) -> arrayToCbor(value, elem)
+    | #array(elem) ->
+      match elem
+        | #uint8 ->
+          match arrayToCbor(array.toList(value), elem)
+            | #some(#array(items)) -> #some(#bytes(array.fromList(list.filterMap(items, byteOf))))
+            | other -> other
+        | else -> arrayToCbor(array.toList(value), elem)
+    | #set(elem) -> arrayToCbor(Set.toList(value), elem)
+    | #map(key, item) -> mapToCbor(value, key, item)
+    | #record(r) -> recordToCbor(value, r)
+    | #union(u) -> unionToCbor(value, u)
+    | #nominal(n) ->
+      #failed(
+        []
+        "{n.name} of {n.module} can't be written as CBOR: a nominal type shows its structure only to its own module"
+      )
+    | #function -> #failed([], "A function can't be written as CBOR")
+    -- A kind of type this version doesn't know: the compiler may describe more kinds than it did.
+    | else -> #failed(
+      []
+      "A value of this type can't be written as CBOR by this version of nanyx.cbor"
+    )
+}
+
+--| `x` as CBOR bytes, with no encoder written for it, by walking its type:
+  `cbor.encode((name = "Ada", age = 36))` is the bytes of `{"name": "Ada", "age": 36}`.
+
+  A record is a map of its fields, each under its name, or under the key a `@cbor(key = 1)`,
+  `@cbor(name = "...")` or `@json(name = "...")` attribute written before it gives, and a field
+  with a `@cbor(tag = 1)` attribute is tagged. A tuple is an array. A tag with no payload is its
+  name, as text, and a tag with one is a map of one pair, the payload under the tag's name, as
+  `{"circle": 1.5}`. An option, `#some(x) | #none`, is `x` or `null`, and a record's field that is
+  `#none` is left out. An `Array(UInt8)` is a byte string, and a list, any other array and a set
+  are arrays. A map is a map, its keys written as its key type is. Numbers of every size are
+  integers or floats, `()` is `null`, and a [`Cbor`] item is written as itself. So what
+  `nanyx.json` writes for a type, `encode` writes the same shape of, in CBOR.
+
+  A function and a nominal type can't be written: they are an [`EncodeError`], with the path to
+  them. A nominal type shows its structure only to its own module, and `encode` learns the value's
+  type from the prelude's `Typed`, so not even a nominal type of your own module is shown to it.
+  Write one with `cbor.encodeWith(x, cbor.encoderFor(type T))`, which sees `T` from where `type T`
+  is written, or with an [`Encoder`] of your own.
+export def encode: [Typed(a)] a -> #some(Array(UInt8)) | EncodeError = { x ->
+  match encodeValue(x)
+    | #some(item) -> #some(encodeItem(item))
+    | failure -> failure
+}
+
+--| `x` as a [`Cbor`] item, with no encoder written for it, written by walking its type as
+  [`encode`] writes it: for an item to put in a larger one, or to encode with
+  [`encodeItemDeterministic`].
+export def encodeValue: [Typed(a)] a -> #some(Cbor) | EncodeError = { x ->
+  match toCbor(x, typeOf)
+    | #some(item) -> #some(item)
+    | #failed(path, message) -> #cannotEncode(path = path, message = message)
+}
+
+--| The encoder that writes a value of the type `t` as [`encode`] does: for writing a part of a
+  value by its type, within an [`Encoder`] of your own. An encoder can't fail, so a value that
+  `encode` gives an [`EncodeError`] for crashes it.
+export def encoderFor: Type(a) -> Encoder(a) = { t ->
+  { x ->
+    match toCbor(x, t)
+      | #some(item) -> item
+      | #failed(path, message) -> crash(describe(#cannotEncode(path = path, message = message)))
+  }
+}
+
+-- Reading a value of any type -------------------------------------------------------------------
+
+--| `read`, with `step` in front of its path when it failed.
+def within: PathStep, Decoded(a) -> Decoded(a) = { step, read ->
+  match read
+    | #some(x) -> #some(x)
+    | #failed(path, message) -> #failed([step, ...path], message)
+}
+
+--| An integer in `x`, made a sized number by `convert`, which names its range in `range`.
+def sizedOf: Cbor, (int -> #some(b) | #outOfRange), string -> Decoded(b) = { x, convert, range ->
+  match intOf(x)
+    | #some(n) ->
+      match convert(n)
+        | #some(y) -> #some(y)
+        | #outOfRange -> #failed([], "Expected an integer from {range}, found {n}")
+    | #failed(path, message) -> #failed(path, message)
+}
+
+--| An integer from 0 to 2^64-1 in `x`.
+def uint64Of: Cbor -> Decoded(UInt64) = {
+  | #bigUnsigned(n) -> #some(n)
+  | other -> sizedOf(other, { n -> int.toUInt64(n) }, "0 to 18446744073709551615")
+}
+
+--| `items` read as values of the type `t`, from `index` on, in front of `acc`, last first.
+def itemsOf: list(Cbor), Type(a), int, list(a) -> Decoded(list(a)) = { items, t, index, acc ->
+  match items
+    | [] -> #some(list.reverse(acc))
+    | [x, ...rest] ->
+      match fromCbor(x, t)
+        | #some(y) -> itemsOf(rest, t, index + 1, [y, ...acc])
+        | #failed(path, message) -> #failed([#index(index), ...path], message)
+}
+
+--| `x`, with a byte string as the array of its bytes, so that an array of bytes reads one.
+def asArray: Cbor -> Cbor = {
+  | #bytes(b) -> #array(list.map(array.toList(b), { byte -> #int(UInt8.toInt(byte)) }))
+  | other -> other
+}
+
+--| The items of the array `x`, read as values of the type `t`.
+def arrayOf: Cbor, Type(a) -> Decoded(list(a)) = { x, t ->
+  match x
+    | #array(items) -> itemsOf(items, t, 0, [])
+    | other -> mismatch("an array", other)
+}
+
+--| The map `x` read as a `Map`, its values of the type `item`. Only a map whose `key` type is
+  `string` can be read.
+def mapOf: Cbor, Type(k), Type(v) -> Decoded(Map(k, v)) = { x, key, item ->
+  match key
+    | #string -> decodePairs(decoderOf({ v -> fromCbor(v, item) }), mapPairs(x), [])
+    | else -> #failed(
+      []
+      "A map can be read from CBOR only with text keys: read a list of pairs, and make a map of it"
+    )
+}
+
+--| The pairs of `x`, when it is a map, and none otherwise, which [`decodePairs`] reads as an empty
+  map: the caller checks the kind first.
+def mapPairs: Cbor -> list((Cbor, Cbor)) = {
+  | #map(pairs) -> pairs
+  | _ -> []
+}
+
+--| `names` as a message lists them: `'a', 'b' or 'c'`.
+def listed: list(string) -> string = { names ->
+  match list.reverse(names)
+    | [] -> "none"
+    | [only] -> "'{only}'"
+    | [last, ...rest] -> list.reverse(rest) \list.map { n -> "'{n}'" } \string.join(
+      ", "
+    ) ++ " or '{last}'"
+}
+
+--| The name of the case of [`Cbor`] that `x` is.
+def cborCaseOf: Cbor -> string = {
+  | #int(_) -> "int"
+  | #bigUnsigned(_) -> "bigUnsigned"
+  | #bigNegative(_) -> "bigNegative"
+  | #bytes(_) -> "bytes"
+  | #text(_) -> "text"
+  | #array(_) -> "array"
+  | #map(_) -> "map"
+  | #tag(_, _) -> "tag"
+  | #float(_) -> "float"
+  | #bool(_) -> "bool"
+  | #null -> "null"
+  | #undefined -> "undefined"
+  | #simple(_) -> "simple"
+}
+
+--| The payload of `x`, a [`Cbor`] item, as walking `Cbor`'s own type reads it: a map as an array of
+  `[key, value]` pairs, a tag as `[number, item]`, and so on.
+def cborPayloadOf: Cbor -> Cbor = {
+  | #map(pairs) -> #array(list.map(pairs, { pair -> #array([pair.0, pair.1]) }))
+  | #tag(n, inner) -> #array([#int(n), inner])
+  | #bigNegative(n) -> #bigUnsigned(n)
+  | #simple(n) -> #int(n)
+  | #undefined -> #null
+  | other -> other
+}
+
+--| A value of the record `r` read from `x`.
+def recordOf: Cbor, RecordInfo(a) -> Decoded(a) = { x, r ->
+  if isTuple(list.map(r.fields, { f -> f.name })) then
+    match x
+      | #array(items) ->
+        if list.length(items) != list.length(r.fields) then #failed(
+          []
+          "Expected an array of {list.length(r.fields)} items, found {list.length(items)}"
+        ) else
+          r.build { f ->
+            match int.fromString(f.name)
+              | #some(i) ->
+                match list.at(items, i)
+                  | #some(item) -> within(
+                    #index(i)
+                    fromCbor(untagged(tagOfField(f.attributes), item), f.type)
+                  )
+                  | #notFound -> #failed([#index(i)], "Expected an item, found none")
+              | #invalidInt -> #failed([], "Expected an item, found none")
+          }
+      | other -> mismatch("an array", other)
+  else
+    match x
+      | #map(pairs) ->
+        r.build { f ->
+          def key = keyOf(f.name, f.attributes)
+
+          match member(pairs, key)
+            | #some(v) -> within(
+              stepOf(key)
+              fromCbor(untagged(tagOfField(f.attributes), v), f.type)
+            )
+            | #notFound ->
+              match f.default
+                | #some(d) -> #some(d)
+                | #none ->
+                  if isOptionType(f.type)
+                    then fromCbor(#null, f.type)
+                    else #failed([stepOf(key)], "Expected the key {diagnostic(key)}, found none")
+        }
+      | other -> mismatch("a map", other)
+}
+
+--| A value of the union `u` read from `x`.
+def unionOf: Cbor, UnionInfo(a) -> Decoded(a) = { x, u ->
+  def names = list.map(u.cases, { c -> c.name })
+
+  def wanted =
+    if isCbor(u.name, u.module)
+      then #tag(cborCaseOf(x), cborPayloadOf(x), #inline)
+      else if isOption(names) then
+        match x
+          | #null -> #tag("none", #null, #inline)
+          | #undefined -> #tag("none", #null, #inline)
+          | other -> #tag("some", other, #inline)
+      else
+        match x
+          | #text(name) -> #tag(name, #null, #bare)
+          | #map([(#text(name), payload)]) -> #tag(name, payload, #member)
+          | _ -> #wrong
+
+  match wanted
+    | #wrong -> mismatch("one of the tags {listed(names)}, as text or a map of one pair", x)
+    | #tag(name, payload, written) -> caseOf(u.cases, name, names, payload, written)
+}
+
+--| A value of the type `t` read from `x`, or the path to what didn't fit, from `x`, and why: what
+  [`decoderFor`] reads.
+def fromCbor: Cbor, Type(a) -> Decoded(a) = { x, t ->
+  match t
+    | #int -> intOf(x)
+    | #float -> floatOf(x)
+    | #bool -> boolOf(x)
+    | #string -> stringOf(x)
+    | #unit ->
+      match x
+        | #null -> #some()
+        | other -> mismatch("null", other)
+    | #int8 -> sizedOf(x, { n -> int.toInt8(n) }, "-128 to 127")
+    | #int16 -> sizedOf(x, { n -> int.toInt16(n) }, "-32768 to 32767")
+    | #int32 -> sizedOf(x, { n -> int.toInt32(n) }, "-2147483648 to 2147483647")
+    | #uint8 -> sizedOf(x, { n -> int.toUInt8(n) }, "0 to 255")
+    | #uint16 -> sizedOf(x, { n -> int.toUInt16(n) }, "0 to 65535")
+    | #uint32 -> sizedOf(x, { n -> int.toUInt32(n) }, "0 to 4294967295")
+    | #uint64 -> uint64Of(x)
+    | #float32 ->
+      match floatOf(x)
+        | #some(y) -> #some(float.toFloat32(y))
+        | #failed(path, message) -> #failed(path, message)
+    | #list(elem) -> arrayOf(x, elem)
+    | #array(elem) ->
+      match arrayOf(asArray(x), elem)
+        | #some(ys) -> #some(array.fromList(ys))
+        | #failed(path, message) -> #failed(path, message)
+    | #set(_) -> #failed([], "A set can't be read from CBOR: read a list, and make a set of it")
+    | #map(key, item) ->
+      match x
+        | #map(_) -> mapOf(x, key, item)
+        | other -> mismatch("a map", other)
+    | #record(r) -> recordOf(x, r)
+    | #union(u) -> unionOf(x, u)
+    | #nominal(n) ->
+      #failed(
+        []
+        "{n.name} of {n.module} can't be read from CBOR: a nominal type shows its structure only to its own module"
+      )
+    | #function -> #failed([], "A function can't be read from CBOR")
+    -- A kind of type this version doesn't know: the compiler may describe more kinds than it did.
+    | else -> #failed(
+      []
+      "A value of this type can't be read from CBOR by this version of nanyx.cbor"
+    )
+}
+
+--| Whether `t` is an option's type, `#some(x) | #none`.
+def isOptionType: Type(a) -> bool = { t ->
+  match t
+    | #union(u) -> isOption(list.map(u.cases, { c -> c.name }))
+    | else -> false
+}
+
+--| The value of the case of `cases` named `name`, its payload read from `payload`. `names` are the
+  names of all the cases, for a message. `written` says how the tag was written: `#bare`, as text,
+  for a tag with no payload, which `payload` is `null` for; `#member`, as the one pair of a map,
+  under which `payload` is; or `#inline`, by the item itself, as an option's and [`Cbor`]'s are.
+def caseOf
+  : list(Case(a)), string, list(string), Cbor, (#bare | #member | #inline) -> Decoded(a)
+  = { cases, name, names, payload, written ->
+    match list.find(cases, { c -> c.name == name })
+      | #some(c) ->
+        match fromCbor(payload, c.type)
+          | #some(p) -> #some(c.build(p))
+          | #failed(path, message) ->
+            match written
+              | #inline -> #failed(path, message)
+              | #member -> #failed([#field(name), ...path], message)
+              | #bare ->
+                match c.type
+                  | #unit -> #failed(path, message)
+                  | else ->
+                    #failed(
+                      path
+                      "Expected the tag '{name}' with its value, as a map of the one key '{name}', found text"
+                    )
+      | #notFound -> #failed([], "Expected one of the tags {listed(names)}, found '{name}'")
+  }
+
+--| The decoder that reads a value of the type `t` by walking it, as [`decode`] does: for reading a
+  part of a value by its type, within a [`Decoder`] of your own. A missing key reads as `#none`
+  when `t` is an option's type, and is an error otherwise.
+export def decoderFor: Type(a) -> Decoder(a) = { t ->
+  def absent =
+    if isOptionType(t) then
+      match fromCbor(#null, t)
+        | #some(x) -> #some(x)
+        | #failed(_, _) -> #none
+    else #none
+
+  Decoder(run = { x -> fromCbor(x, t) }, absent = absent)
+}
+
+--| A value of the type given first, read from the [`Cbor`] item by walking the type, as [`decode`]
+  reads one, or a [`DecodeError`] with the path to what didn't fit, and why.
+export def decodeValue: Type(a), Cbor -> #some(a) | DecodeError = { t, x ->
+  decodeItemWith(x, decoderFor(t))
+}
+
+--| A value of the type given first, read from the CBOR bytes, with no decoder written for it:
+  `cbor.decode(type User, bytes)`. The type is walked as [`encode`] walks it, so what `encode`
+  writes, `decode` reads back. A missing key is the field's default when its type gives it one, and
+  `#none` for a field whose type is an option; any other is an error. An integer read as a sized
+  number must be in its range, and a float is read from a float or an integer. A field with a
+  `@cbor(tag = n)` attribute reads its value with or without the tag.
+
+  Bytes that aren't CBOR are an `#invalidCbor`, and an item that doesn't fit a [`DecodeError`], with
+  the path to it. A set, a map with keys other than text, a function, and a nominal type of
+  another module can't be read; read one with a [`Decoder`] of your own instead.
+export def decode: Type(a), Array(UInt8) -> #some(a) | DecodeError | CborError = { t, b ->
+  decodeWith(b, decoderFor(t))
+}
