@@ -1,5 +1,5 @@
--- cbor.encode writes each integer, length and tag in its shortest head and each float in the
--- shortest precision that keeps it; cbor.encodeDeterministic also sorts each map's keys by their bytes
+-- cbor.encodeItem writes each integer, length and tag in its shortest head and each float in the
+-- shortest precision that keeps it; cbor.encodeItemDeterministic also sorts each map's keys by their bytes
 ::install nanyx.cbor ./nanyx.cbor
 
 import nanyx.cbor/cbor as cbor
@@ -10,9 +10,9 @@ def hex = { (bytes: Array(UInt8)) ->
 }
 
 def show = { (item: cbor.Cbor) ->
-  def bytes = cbor.encode(item)
+  def bytes = cbor.encodeItem(item)
 
-  def back = match cbor.decode(bytes)
+  def back = match cbor.decodeItem(bytes)
     | #some(read) -> (if read == item or cbor.diagnostic(read) == cbor.diagnostic(item)
       then ""
       else " read back as {cbor.diagnostic(read)}")
@@ -55,9 +55,9 @@ def unsorted = #map(
   ]
 )
 
-println("as held:       {hex(cbor.encode(unsorted))}")
-println("deterministic: {hex(cbor.encodeDeterministic(unsorted))}")
+println("as held:       {hex(cbor.encodeItem(unsorted))}")
+println("deterministic: {hex(cbor.encodeItemDeterministic(unsorted))}")
 
-match cbor.decode(cbor.encode(#tag(55799, #array([]))))
+match cbor.decodeItem(cbor.encodeItem(#tag(55799, #array([]))))
   | #some(item) -> println("a tag 55799 around the whole item is removed: {cbor.diagnostic(item)}")
   | failure -> println(cbor.describe(failure))

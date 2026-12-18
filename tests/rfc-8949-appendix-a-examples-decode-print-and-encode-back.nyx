@@ -129,10 +129,10 @@ def check = { (example: (string, string, string)) ->
   def (hex, expected, preferred) = example
   def encodedAs = if preferred == "" then hex else preferred
 
-  match cbor.decode(fromHex(hex))
+  match cbor.decodeItem(fromHex(hex))
     | #some(item) ->
       def text = cbor.diagnostic(item)
-      def again = toHex(cbor.encode(item))
+      def again = toHex(cbor.encodeItem(item))
       if text != expected then println("{hex}: read as {text}, not {expected}")
       if again != encodedAs then println("{hex}: encoded back as {again}, not {encodedAs}")
     | failure -> println("{hex}: {cbor.describe(failure)}")

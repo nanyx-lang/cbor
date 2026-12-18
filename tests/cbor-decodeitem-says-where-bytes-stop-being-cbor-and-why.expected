@@ -1,0 +1,20 @@
+Expected an item, found the end of the bytes, at byte 0
+Expected 1 byte of argument after the initial byte, found the end of the bytes, at byte 0
+Expected 2 bytes of argument after the initial byte, found the end of the bytes, at byte 0
+The additional information 28 is reserved, at byte 0
+The string's length, 3 bytes, runs past the end of the bytes, at byte 0
+A text string must be UTF-8, at byte 0
+A map holds the key "a" twice, at byte 7
+A map holds the key 1 twice, at byte 5
+Expected the end of the bytes after the item, at byte 9
+The string's length, 9223372036854775807 bytes, runs past the end of the bytes, at byte 0
+The array's 256 items can't fit in the bytes left, at byte 0
+A break code ends only an item of indefinite length, at byte 0
+An item of major type 0 can't have an indefinite length, at byte 0
+The simple value 5 must be written in the initial byte, at byte 0
+A chunk of a string of indefinite length must be a string of the same type, at byte 1
+A chunk of a string of indefinite length must have a definite length, at byte 1
+Expected the end of the bytes after the item, at byte 1
+255(0)
+The tag number 9223372036854775808 is past the range of int, at byte 0
+Items nest more than 512 deep, at byte 513

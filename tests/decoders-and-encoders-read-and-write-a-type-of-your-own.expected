@@ -1,0 +1,15 @@
+{1: "t1", 2: 1(1700000000), "values": [21.5, 22.0], "unit": "C", "raw": h'ff'}
+read back the same: true
+{1: "t2", 2: 1(1.5), "values": [], "raw": h''}
+read back the same: true
+read 2013-03-21T20:04:00Z
+read 1970-01-01T00:00:01.5Z
+Expected a date and time, tagged 0 or 1, found an integer
+read https://nanyx.dev
+Expected an item tagged 32, found an item tagged 33
+[2]: Expected the key 2, found none
+a[1]: Expected an integer, found a text string
+[7]: Expected a text string as a key, found an integer
+Expected an integer in the range of int, found 18446744073709551615
+Expected an integer, found a text string
+read 3

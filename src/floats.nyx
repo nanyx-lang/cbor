@@ -26,7 +26,7 @@ def notANumber: float = 0.0 / 0.0
 --| The value of a float whose sign bit is `negative`, whose biased exponent is `exponent` and whose
   fraction is `fraction`, in a format with `fractionBits` bits of fraction, a bias of `bias`, and
   `maxExponent` as the exponent of infinities and NaNs.
-def floatOf
+def floatFromBits
   : bool, int, int, int, int, int -> float
   = { negative, exponent, fraction, fractionBits, bias, maxExponent ->
     def magnitude =
@@ -42,7 +42,7 @@ def floatOf
 
 --| The half-precision float whose 16 bits are `bits`.
 def halfOf: int -> float = { bits ->
-  floatOf(
+  floatFromBits(
     int.bitAnd(bits, 32768) != 0
     int.bitAnd(int.shiftRight(bits, 10), 31)
     int.bitAnd(bits, 1023)
@@ -54,7 +54,7 @@ def halfOf: int -> float = { bits ->
 
 --| The single-precision float whose 32 bits are `bits`.
 def singleOf: int -> float = { bits ->
-  floatOf(
+  floatFromBits(
     int.bitAnd(bits, 2147483648) != 0
     int.bitAnd(int.shiftRight(bits, 23), 255)
     int.bitAnd(bits, 8388607)
@@ -66,7 +66,7 @@ def singleOf: int -> float = { bits ->
 
 --| The double-precision float whose 64 bits are `bits`.
 def doubleOf: int -> float = { bits ->
-  floatOf(
+  floatFromBits(
     bits < 0
     int.bitAnd(int.shiftRight(bits, 52), 2047)
     int.bitAnd(bits, 4503599627370495)

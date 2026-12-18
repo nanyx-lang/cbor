@@ -1,0 +1,80 @@
+-- Decoders and encoders read and write a type of your own, by key, by integer key and by tag
+::install nanyx.cbor ./nanyx.cbor
+
+import (
+  nanyx.cbor/cbor as cbor
+  nanyx.cbor/encode as encode
+)
+
+type Reading = (
+  sensor: string
+  at: Instant
+  values: list(float)
+  unit: #some(string) | #none
+  raw: Array(UInt8)
+)
+
+def reading: cbor.Decoder(Reading) = cbor.record {
+  def sensor = try cbor.intField(1, cbor.string)
+  def at = try cbor.intField(2, cbor.instant)
+  def values = try cbor.field("values", cbor.list(cbor.float))
+  def unit = try cbor.field("unit", cbor.optional(cbor.string))
+  def raw = try cbor.field("raw", cbor.bytes)
+  return Reading(sensor = sensor, at = at, values = values, unit = unit, raw = raw)
+}
+
+def writeReading: cbor.Encoder(Reading) = encode.object(
+  [
+    encode.intField(1, { r -> r.sensor }, encode.string)
+    encode.intField(2, { r -> r.at }, encode.instant)
+    encode.field("values", { r -> r.values }, encode.list(encode.float))
+    encode.optionalField("unit", { r -> r.unit }, encode.string)
+    encode.field("raw", { r -> r.raw }, encode.bytes)
+  ]
+)
+
+def show = { (r: Reading) ->
+  def bytes = cbor.encodeWith(r, writeReading)
+
+  match cbor.decodeItem(bytes)
+    | #some(item) -> println(cbor.diagnostic(item))
+    | failure -> println(cbor.describe(failure))
+
+  match cbor.decodeWith(bytes, reading)
+    | #some(back) -> println("read back the same: {back == r}")
+    | failure -> println(cbor.describe(failure))
+}
+
+def epoch = Instant.epoch
+
+show(
+  Reading(
+    sensor = "t1"
+    at = epoch \Instant.plus(1700000000s)
+    values = [21.5, 22.0]
+    unit = #some("C")
+    raw = Array[255]
+  )
+)
+
+show(
+  Reading(sensor = "t2", at = epoch \Instant.plus(1500ms), values = [], unit = #none, raw = Array[])
+)
+
+def run = { (item: cbor.Cbor), (decoder: cbor.Decoder(a)) ->
+  match cbor.decodeItemWith(item, decoder)
+    | #some(x) -> println("read {x}")
+    | failure -> println(cbor.describe(failure))
+}
+
+run(#tag(0, #text("2013-03-21T20:04:00Z")), cbor.convert(cbor.instant, Instant.toIsoString))
+run(#tag(1, #float(1.5)), cbor.convert(cbor.instant, Instant.toIsoString))
+run(#int(5), cbor.instant)
+run(#tag(32, #text("https://nanyx.dev")), cbor.tagged(32, cbor.string))
+run(#tag(33, #text("x")), cbor.tagged(32, cbor.string))
+run(#map([(#int(1), #text("a"))]), cbor.intField(2, cbor.string))
+run(#map([(#text("a"), #array([#int(1), #text("b")]))]), cbor.dict(cbor.list(cbor.int)))
+run(#map([(#int(7), #int(1))]), cbor.dict(cbor.int))
+run(#bigUnsigned(18446744073709551615), cbor.int)
+run(#text("x"), cbor.oneOf([cbor.int, cbor.convert(cbor.bool, { b -> if b then 1 else 0 })]))
+run(#int(3), cbor.oneOf([cbor.int, cbor.fail("never")]))

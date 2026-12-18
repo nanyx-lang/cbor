@@ -1,0 +1,9 @@
+{1: 2, -1: "P-256", "x-coordinate": h'010203'}
+read back the same: true
+{"name": "launch", "at": 1(1700000000), "shapes": [{"circle": 1.5}, {"rect": {"width": 2.0, "height": 0.5}}, "empty"], "point": [3, -4], "sizes": {"small": -5, "big": 18446744073709551615, "tiny": 0.25}, "labels": {"a": 1}, "extra": 32("https://nanyx.dev")}
+read back the same: true
+untagged: 5
+[1]: Expected an integer, found a text string
+[1]: Expected one of the tags 'circle', 'rect' or 'empty', found 'square'
+Expected an integer from -128 to 127, found 300
+A function can't be written as CBOR
